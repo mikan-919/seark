@@ -20,9 +20,12 @@ pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
         // SAFETY: NEON is architecturally guaranteed on AArch64 targets.
-        return unsafe { dot_i8_neon(a, b) };
+        unsafe { dot_i8_neon(a, b) }
     }
-    dense_scalar::dot_i8_scalar(a, b)
+    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+    {
+        dense_scalar::dot_i8_scalar(a, b)
+    }
 }
 
 /// Computes the exact asymmetric dot product between `q_i8` and packed Binary1b `d_bits`.
@@ -42,9 +45,12 @@ pub fn asymmetric_dot_binary1b(q_i8: &[i8], d_bits: &[u8]) -> i32 {
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
         // SAFETY: NEON is architecturally guaranteed on AArch64 targets.
-        return unsafe { asymmetric_dot_binary1b_neon(q_i8, d_bits) };
+        unsafe { asymmetric_dot_binary1b_neon(q_i8, d_bits) }
     }
-    dense_scalar::asymmetric_dot_binary1b(q_i8, d_bits)
+    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+    {
+        dense_scalar::asymmetric_dot_binary1b(q_i8, d_bits)
+    }
 }
 
 /// Computes the exact Hamming distance (number of differing bits) between equal-length byte slices.
@@ -60,9 +66,12 @@ pub fn hamming_popcnt_bytes(a: &[u8], b: &[u8]) -> u32 {
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
         // SAFETY: NEON is architecturally guaranteed on AArch64 targets.
-        return unsafe { hamming_popcnt_neon(a, b) };
+        unsafe { hamming_popcnt_neon(a, b) }
     }
-    hamming_popcnt_scalar(a, b)
+    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+    {
+        hamming_popcnt_scalar(a, b)
+    }
 }
 
 #[allow(dead_code)]
