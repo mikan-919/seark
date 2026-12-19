@@ -302,7 +302,7 @@ impl<'a> SrkView<'a> {
         }
 
         let dense_dim = buf.read_u16_le(0x10)?;
-        if !(64..=4096).contains(&dense_dim) || !dense_dim.is_multiple_of(64) {
+        if !(64..=4096).contains(&dense_dim) || (dense_dim & 63) != 0 {
             return Err(SrkVerifyError::InvalidDenseDim(dense_dim));
         }
 
@@ -331,7 +331,7 @@ impl<'a> SrkView<'a> {
         }
 
         let section_dir_off = buf.read_u64_le(0x20)?;
-        if section_dir_off < SRK_HEADER_LEN || !section_dir_off.is_multiple_of(SRK_ALIGN) {
+        if section_dir_off < SRK_HEADER_LEN || (section_dir_off & (SRK_ALIGN - 1)) != 0 {
             return Err(SrkVerifyError::UnalignedSectionDir(section_dir_off));
         }
 
@@ -352,13 +352,7 @@ impl<'a> SrkView<'a> {
         }
 
         let body_end = actual_len - SRK_FOOTER_LEN;
-        let dir_byte_len = u64::from(section_count)
-            .checked_mul(SRK_SECTION_ENTRY_LEN)
-            .ok_or(SrkVerifyError::SectionDirOutOfBounds {
-                off: section_dir_off,
-                len: u64::MAX,
-                body_end,
-            })?;
+        let dir_byte_len = u64::from(section_count) << 5;
         let dir_end = section_dir_off.checked_add(dir_byte_len).ok_or(
             SrkVerifyError::SectionDirOutOfBounds {
                 off: section_dir_off,
@@ -399,13 +393,13 @@ impl<'a> SrkView<'a> {
 
         let mut i = 0usize;
         while i < count_usize {
-            let entry_off = section_dir_off
-                .checked_add((i as u64) * SRK_SECTION_ENTRY_LEN)
-                .ok_or(SrkVerifyError::SectionDirOutOfBounds {
+            let entry_off = section_dir_off.checked_add((i as u64) << 5).ok_or(
+                SrkVerifyError::SectionDirOutOfBounds {
                     off: section_dir_off,
                     len: dir_byte_len,
                     body_end,
-                })?;
+                },
+            )?;
 
             let kind_raw = buf.read_u16_le(entry_off)?;
             let kind = SectionKind::from_u16(kind_raw)
@@ -431,7 +425,7 @@ impl<'a> SrkView<'a> {
             let byte_len = buf.read_u64_le(entry_off + 0x10)?;
             let elem_count = buf.read_u64_le(entry_off + 0x18)?;
 
-            if offset < SRK_HEADER_LEN || !offset.is_multiple_of(SRK_ALIGN) {
+            if offset < SRK_HEADER_LEN || (offset & (SRK_ALIGN - 1)) != 0 {
                 return Err(SrkVerifyError::UnalignedSectionOffset { kind, offset });
             }
 
@@ -463,7 +457,7 @@ impl<'a> SrkView<'a> {
 
             match kind {
                 SectionKind::TombstoneBitset => {
-                    let min_bytes = u64::from(num_docs).div_ceil(8);
+                    let min_bytes = (u64::from(num_docs) + 7) >> 3;
                     if elem_count != u64::from(num_docs) || byte_len < min_bytes {
                         return Err(SrkVerifyError::InvalidTombstoneSection {
                             elem_count,
@@ -694,7 +688,7 @@ mod kani_proofs {
         let bad_dir_off: u64 = kani::any();
         kani::assume(
             bad_dir_off < SRK_HEADER_LEN
-                || !bad_dir_off.is_multiple_of(SRK_ALIGN)
+                || (bad_dir_off & (SRK_ALIGN - 1)) != 0
                 || bad_dir_off > 160 - SRK_FOOTER_LEN - SRK_SECTION_ENTRY_LEN,
         );
         let dbytes = bad_dir_off.to_le_bytes();

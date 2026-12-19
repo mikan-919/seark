@@ -8,7 +8,9 @@
 
 pub mod bmw;
 pub mod checked_slice;
+pub mod compaction;
 pub mod dense_scalar;
+pub mod ed25519;
 pub mod fusion;
 pub mod hash;
 pub mod ident_index;

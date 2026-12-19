@@ -5,14 +5,23 @@
 #![forbid(unsafe_code)]
 
 mod eval_bench;
+mod json_rpc;
+mod mcp_server;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use mcp_server::{
+    LiveGroundingFetcher, McpEngine, McpServerConfig, MountedPackDescriptor, NoopOfflineFetcher,
+    serve_http, serve_stdio,
+};
+use seark_core::compaction::{CompactionOptions, build_upsert_tombstones, compact_pack_mount};
+use seark_core::ed25519::{MinisignPublicKey, ed25519_public_key_from_seed, sign_minisign};
 use seark_core::hash::xxh3_64;
 use seark_core::l1_engine::{
     PackMount, SearchKernels, SearchParams, default_dense_adc, search_packs_with_kernels,
@@ -25,6 +34,11 @@ use seark_core::section_codec::{
 use seark_core::srk_format::{DenseQuant, SectionKind, SrkFlags, SrkView};
 use seark_core::srk_writer::{SrkBuilder, SrkPackMeta, SrkSectionInput, encode_tombstone_bitset};
 use seark_core::tombstone::{TombstoneFileBuilder, TombstoneFileView};
+use seark_io::fetcher::{DEFAULT_MAX_CHARS, FetchOptions, GroundingFetcher};
+use seark_io::registry::{
+    HttpRegistrySource, LocalDirRegistrySource, SyncOptions, hex_encode_32, list_store_packs_fast,
+    open_store_pack_fast, sync_registry_packs,
+};
 use seark_io::rustdoc_ingest::{RustdocIngestOptions, ingest_rustdoc_html_dir};
 use seark_io::workspace_hints::resolve_workspace_hints;
 use seark_io::{VerifiedPackBundle, verify_single_srk};
@@ -126,9 +140,18 @@ fn run(args: &[String]) -> Result<(), String> {
             match sub {
                 "build" => cmd_pack_build(&args[2..]),
                 "tombstones" => cmd_pack_tombstones(&args[2..]),
-                _ => Err("usage: seark pack <build|tombstones> [options]".to_owned()),
+                "compact" => cmd_pack_compact(&args[2..]),
+                "upsert-tombstones" => cmd_pack_upsert_tombstones(&args[2..]),
+                "sign-catalog" => cmd_pack_sign_catalog(&args[2..]),
+                _ => Err(
+                    "usage: seark pack <build|tombstones|compact|upsert-tombstones|sign-catalog> [options]"
+                        .to_owned(),
+                ),
             }
         }
+        "sync" => cmd_sync(&args[1..]),
+        "fetch" => cmd_fetch(&args[1..]),
+        "mcp" => cmd_mcp(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         "search" => cmd_search(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
@@ -143,10 +166,15 @@ seark {VERSION} — Clean-room local-first sparse-dense hybrid search & MCP grou
 
 USAGE:
     seark pack build (--input <dir> | --rustdoc-html <dir>) --out <file.srk> [--mode embed_url_only|full_text] [--quant rabitq|binary1b] [--fine-sq4] [--gen-id 0] [--pack-id <name>] [--scope-tag <tag>] [--url-prefix <url>] [--max-files <N>] [--max-chunks <N>] [--dense-dim 512] [--tombstones-out <tombstones.bin>]
-    seark pack build --tombstones-only --pack-id <name> --seq <u64> --spec <gen:num_docs:id1,id2;...> --out <tombstones.bin>
     seark pack tombstones --pack-id <name> --seq <u64> --spec <gen:num_docs:id1,id2;...> --out <tombstones.bin>
+    seark pack compact <base.srk> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] --out <new_base.srk> [--if-needed] [--no-upsert-dedup] [--json]
+    seark pack upsert-tombstones <base.srk> [--delta <delta.srk>...] [--tombstones <prev.bin>] [--seq <u64>] --out <tombstones.bin>
+    seark pack sign-catalog --seed-hex <64hex> [--key-id <8chars>] [--comment <text>] --in <catalog.toml> --out <catalog.toml.minisig>
+    seark sync --registry <dir_or_http_url> --store <store_dir> [--pack <id>...] [--pubkey <RWQ...|64hex>] [--require-signature] [--auto-compact] [--json]
+    seark fetch <url> [--anchor <id>] [--max-chars 4000] [--ignore-robots] [--json]
+    seark mcp [--stdio | --http 127.0.0.1:29484] [--packs <p1.srk,...> | --store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--workspace-hints [--workspace-dir <dir>]] [--offline]
     seark verify <base.srk> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--json]
-    seark search <query> --packs <p1.srk[,p2.srk]> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--top-k 5] [--max-per-url 2] [--scope <tag>] [--prefer-scope <tag>] [--workspace-hints [--workspace-dir <dir>]] [--json]
+    seark search <query> (--packs <p1.srk[,p2.srk]> | --store <store_dir>) [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--top-k 5] [--max-per-url 2] [--scope <tag>] [--prefer-scope <tag>] [--workspace-hints [--workspace-dir <dir>]] [--json]
     seark bench <base.srk> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--iters 3] [--json]
 
 OPTIONS:
@@ -581,12 +609,17 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
             .clone()
     };
 
+    let base_file_b3 = fs::read(&base_path)
+        .map(|b| hex_encode_32(&seark_core::hash::blake3_hash(&b)))
+        .map_err(|e| format!("failed to read '{}': {e}", base_path.display()))?;
+
     if json_output {
         let elapsed_ms = (report.elapsed_micros as f64) / 1000.0;
         println!(
-            "{{\"pack_id_hash\":\"{:016x}\",\"model_id_hash\":\"{:016x}\",\"base_docs\":{},\"delta_count\":{},\"delta_docs\":{},\"deleted_docs\":{},\"live_docs\":{},\"compaction_needed\":{},\"elapsed_us\":{},\"elapsed_ms\":{elapsed_ms:.3}}}",
+            "{{\"pack_id_hash\":\"{:016x}\",\"model_id_hash\":\"{:016x}\",\"file_blake3\":\"{}\",\"base_docs\":{},\"delta_count\":{},\"delta_docs\":{},\"deleted_docs\":{},\"live_docs\":{},\"compaction_needed\":{},\"elapsed_us\":{},\"elapsed_ms\":{elapsed_ms:.3}}}",
             report.pack_id_hash,
             report.model_id_hash,
+            base_file_b3,
             report.base_docs,
             report.delta_count,
             report.delta_docs,
@@ -600,6 +633,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         println!("VERIFIED OK");
         println!("  pack_id_hash:      {:016x}", report.pack_id_hash);
         println!("  model_id_hash:     {:016x}", report.model_id_hash);
+        println!("  file_blake3:       {base_file_b3}");
         println!("  base_docs:         {}", report.base_docs);
         println!("  delta_count:       {}", report.delta_count);
         println!("  delta_docs:        {}", report.delta_docs);
@@ -630,6 +664,7 @@ fn mount_bundle_view<'a>(bundle: &'a VerifiedPackBundle) -> Result<PackMount<'a>
 fn cmd_search(args: &[String]) -> Result<(), String> {
     let mut query: Option<String> = None;
     let mut base_paths: Vec<PathBuf> = Vec::new();
+    let mut store_dir: Option<PathBuf> = None;
     let mut delta_paths: Vec<PathBuf> = Vec::new();
     let mut tombstones_path: Option<PathBuf> = None;
     let mut top_k: usize = 5;
@@ -649,6 +684,7 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                     base_paths.push(PathBuf::from(p.trim()));
                 }
             }
+            "--store" => store_dir = Some(PathBuf::from(next_val(args, &mut i, "--store")?)),
             "--delta" => delta_paths.push(PathBuf::from(next_val(args, &mut i, "--delta")?)),
             "--tombstones" => {
                 tombstones_path = Some(PathBuf::from(next_val(args, &mut i, "--tombstones")?))
@@ -688,8 +724,8 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     }
 
     let query = query.ok_or_else(|| "missing <query> for 'seark search'".to_owned())?;
-    if base_paths.is_empty() {
-        return Err("missing required --packs <file.srk[,file2.srk]>".to_owned());
+    if base_paths.is_empty() && store_dir.is_none() {
+        return Err("provide --packs <file.srk[,file2.srk]> or --store <store_dir>".to_owned());
     }
     if (!delta_paths.is_empty() || tombstones_path.is_some()) && base_paths.len() > 1 {
         return Err("--delta / --tombstones apply to a single base pack in --packs".to_owned());
@@ -705,7 +741,7 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
         resolved_hints = Some(hints);
     }
 
-    let mut bundles = Vec::with_capacity(base_paths.len());
+    let mut bundles = Vec::new();
     for (idx, bp) in base_paths.iter().enumerate() {
         let deltas_slice: &[PathBuf] = if idx == 0 { &delta_paths } else { &[] };
         let tb_ref = if idx == 0 {
@@ -717,6 +753,15 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
             VerifiedPackBundle::open_fast_mount(bp, deltas_slice, tb_ref)
                 .map_err(|e| e.to_string())?,
         );
+    }
+    if let Some(ref sdir) = store_dir {
+        let store_mounted = load_store_bundles(sdir, resolved_hints.as_ref())?;
+        for m in store_mounted {
+            bundles.push(m.bundle);
+        }
+    }
+    if bundles.is_empty() {
+        return Err("no active packs found in --store / --packs".to_owned());
     }
 
     let mut mounts = Vec::with_capacity(bundles.len());
@@ -953,6 +998,520 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+fn load_store_bundles(
+    store_dir: &Path,
+    hints: Option<&seark_io::workspace_hints::WorkspaceHints>,
+) -> Result<Vec<seark_io::registry::MountedStorePack>, String> {
+    if let Some(h) = hints
+        && !h.suggested_packs.is_empty()
+    {
+        let mut selected = Vec::new();
+        for id in &h.suggested_packs {
+            if let Ok(m) = open_store_pack_fast(store_dir, id) {
+                selected.push(m);
+            }
+        }
+        if !selected.is_empty() {
+            return Ok(selected);
+        }
+    }
+    list_store_packs_fast(store_dir).map_err(|e| e.to_string())
+}
+
+fn cmd_pack_compact(args: &[String]) -> Result<(), String> {
+    let mut base_path: Option<PathBuf> = None;
+    let mut delta_paths: Vec<PathBuf> = Vec::new();
+    let mut tombstones_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut if_needed = false;
+    let mut dedup_latest = true;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--delta" => delta_paths.push(PathBuf::from(next_val(args, &mut i, "--delta")?)),
+            "--tombstones" => {
+                tombstones_path = Some(PathBuf::from(next_val(args, &mut i, "--tombstones")?))
+            }
+            "--out" => out_path = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
+            "--if-needed" => if_needed = true,
+            "--no-upsert-dedup" => dedup_latest = false,
+            "--json" => json_output = true,
+            arg if arg.starts_with('-') => {
+                return Err(format!("unknown option '{arg}' for 'pack compact'"));
+            }
+            p => {
+                if base_path.is_some() {
+                    return Err("only one <base.srk> positional argument is allowed".to_owned());
+                }
+                base_path = Some(PathBuf::from(p));
+            }
+        }
+        i += 1;
+    }
+
+    let base_path = base_path.ok_or_else(|| "missing required <base.srk>".to_owned())?;
+    let out_path = out_path.ok_or_else(|| "missing required --out <new_base.srk>".to_owned())?;
+
+    let bundle =
+        VerifiedPackBundle::open_and_verify(&base_path, &delta_paths, tombstones_path.as_deref())
+            .map_err(|e| e.to_string())?;
+    if if_needed && !bundle.report().compaction_needed {
+        if json_output {
+            println!(
+                "{{\"compacted\":false,\"reason\":\"below_15_percent_threshold\",\"live_docs\":{}}}",
+                bundle.report().live_docs
+            );
+        } else {
+            println!(
+                "SKIPPED: compaction_needed=false (live_docs={}, deleted_docs={}, delta_docs={})",
+                bundle.report().live_docs,
+                bundle.report().deleted_docs,
+                bundle.report().delta_docs
+            );
+        }
+        return Ok(());
+    }
+
+    let mount = mount_bundle_view(&bundle)?;
+    let out = compact_pack_mount(
+        &mount,
+        &CompactionOptions {
+            dedup_latest_url_anchor: dedup_latest,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    write_file_with_parents(&out_path, &out.srk_bytes)?;
+
+    if json_output {
+        println!(
+            "{{\"compacted\":true,\"old_base_docs\":{},\"old_delta_docs\":{},\"old_deleted_docs\":{},\"superseded_upserts\":{},\"new_base_docs\":{},\"bytes_written\":{}}}",
+            out.stats.old_base_docs,
+            out.stats.old_delta_docs,
+            out.stats.old_deleted_docs,
+            out.stats.superseded_upserts,
+            out.stats.new_base_docs,
+            out.stats.bytes_written,
+        );
+    } else {
+        println!(
+            "COMPACTED {} (old_base={}, old_delta={}, deleted={}, upserted={}, new_base={}, bytes={})",
+            out_path.display(),
+            out.stats.old_base_docs,
+            out.stats.old_delta_docs,
+            out.stats.old_deleted_docs,
+            out.stats.superseded_upserts,
+            out.stats.new_base_docs,
+            out.stats.bytes_written,
+        );
+    }
+    Ok(())
+}
+
+fn cmd_pack_upsert_tombstones(args: &[String]) -> Result<(), String> {
+    let mut base_path: Option<PathBuf> = None;
+    let mut delta_paths: Vec<PathBuf> = Vec::new();
+    let mut tombstones_path: Option<PathBuf> = None;
+    let mut seq: u64 = 1;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--delta" => delta_paths.push(PathBuf::from(next_val(args, &mut i, "--delta")?)),
+            "--tombstones" => {
+                tombstones_path = Some(PathBuf::from(next_val(args, &mut i, "--tombstones")?))
+            }
+            "--seq" => {
+                seq = next_val(args, &mut i, "--seq")?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid --seq integer".to_owned())?;
+            }
+            "--out" => out_path = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
+            arg if arg.starts_with('-') => {
+                return Err(format!(
+                    "unknown option '{arg}' for 'pack upsert-tombstones'"
+                ));
+            }
+            p => {
+                if base_path.is_some() {
+                    return Err("only one <base.srk> positional argument is allowed".to_owned());
+                }
+                base_path = Some(PathBuf::from(p));
+            }
+        }
+        i += 1;
+    }
+
+    let base_path = base_path.ok_or_else(|| "missing required <base.srk>".to_owned())?;
+    let out_path = out_path.ok_or_else(|| "missing required --out <tombstones.bin>".to_owned())?;
+    let bundle =
+        VerifiedPackBundle::open_fast_mount(&base_path, &delta_paths, tombstones_path.as_deref())
+            .map_err(|e| e.to_string())?;
+    let mount = mount_bundle_view(&bundle)?;
+    let tb_bytes = build_upsert_tombstones(&mount, seq).map_err(|e| e.to_string())?;
+    write_file_with_parents(&out_path, &tb_bytes)?;
+    println!(
+        "built upsert tombstones {} (seq={seq}, bytes={})",
+        out_path.display(),
+        tb_bytes.len()
+    );
+    Ok(())
+}
+
+fn cmd_pack_sign_catalog(args: &[String]) -> Result<(), String> {
+    let mut seed_hex: Option<String> = None;
+    let mut key_id_str = String::from("SEARK001");
+    let mut comment = String::from("seark-registry");
+    let mut in_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seed-hex" => seed_hex = Some(next_val(args, &mut i, "--seed-hex")?.to_owned()),
+            "--key-id" => key_id_str = next_val(args, &mut i, "--key-id")?.to_owned(),
+            "--comment" => comment = next_val(args, &mut i, "--comment")?.to_owned(),
+            "--in" => in_path = Some(PathBuf::from(next_val(args, &mut i, "--in")?)),
+            "--out" => out_path = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
+            other => return Err(format!("unknown option '{other}' for 'pack sign-catalog'")),
+        }
+        i += 1;
+    }
+
+    let seed_hex = seed_hex.ok_or_else(|| "missing --seed-hex <64hex>".to_owned())?;
+    let seed = parse_hex_32(&seed_hex)?;
+    if key_id_str.len() != 8 {
+        return Err("--key-id must be exactly 8 ASCII bytes".to_owned());
+    }
+    let mut key_id = [0u8; 8];
+    key_id.copy_from_slice(key_id_str.as_bytes());
+
+    let in_path = in_path.ok_or_else(|| "missing --in <catalog.toml>".to_owned())?;
+    let out_path = out_path.ok_or_else(|| "missing --out <catalog.toml.minisig>".to_owned())?;
+    let catalog_bytes =
+        fs::read(&in_path).map_err(|e| format!("failed to read '{}': {e}", in_path.display()))?;
+
+    let minisig = sign_minisign(&seed, key_id, &catalog_bytes, &comment);
+    write_file_with_parents(&out_path, minisig.as_bytes())?;
+
+    let pk = MinisignPublicKey {
+        key_id: Some(key_id),
+        public_key: ed25519_public_key_from_seed(&seed),
+    };
+    println!(
+        "signed {} -> {} (pubkey={})",
+        in_path.display(),
+        out_path.display(),
+        pk.to_minisign_base64()
+    );
+    Ok(())
+}
+
+fn parse_hex_32(s: &str) -> Result<[u8; 32], String> {
+    let t = s.trim();
+    if t.len() != 64 {
+        return Err("seed must be exactly 64 hex characters".to_owned());
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&t[2 * i..2 * i + 2], 16)
+            .map_err(|_| "invalid hex digit in --seed-hex".to_owned())?;
+    }
+    Ok(out)
+}
+
+fn cmd_sync(args: &[String]) -> Result<(), String> {
+    let mut registry: Option<String> = None;
+    let mut store_dir: Option<PathBuf> = None;
+    let mut requested_packs: Vec<String> = Vec::new();
+    let mut trusted_pubkey: Option<String> = None;
+    let mut require_signature = false;
+    let mut auto_compact = false;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--registry" => registry = Some(next_val(args, &mut i, "--registry")?.to_owned()),
+            "--store" => store_dir = Some(PathBuf::from(next_val(args, &mut i, "--store")?)),
+            "--pack" => {
+                for p in next_val(args, &mut i, "--pack")?
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    requested_packs.push(p.trim().to_owned());
+                }
+            }
+            "--pubkey" => trusted_pubkey = Some(next_val(args, &mut i, "--pubkey")?.to_owned()),
+            "--require-signature" => require_signature = true,
+            "--auto-compact" => auto_compact = true,
+            "--json" => json_output = true,
+            other => return Err(format!("unknown option '{other}' for 'sync'")),
+        }
+        i += 1;
+    }
+
+    let registry = registry.ok_or_else(|| "missing --registry <dir_or_http_url>".to_owned())?;
+    let store_dir = store_dir.ok_or_else(|| "missing --store <store_dir>".to_owned())?;
+
+    let opts = SyncOptions {
+        requested_packs,
+        trusted_pubkey,
+        require_signature,
+        auto_compact,
+    };
+
+    let outcomes = if registry.starts_with("http://") || registry.starts_with("https://") {
+        let mut src = HttpRegistrySource::new(&registry);
+        sync_registry_packs(&mut src, &store_dir, &opts).map_err(|e| e.to_string())?
+    } else {
+        let mut src = LocalDirRegistrySource::new(&registry);
+        sync_registry_packs(&mut src, &store_dir, &opts).map_err(|e| e.to_string())?
+    };
+
+    if json_output {
+        print!("{{\"synced\":[");
+        for (idx, o) in outcomes.iter().enumerate() {
+            if idx > 0 {
+                print!(",");
+            }
+            print!(
+                "{{\"pack_id\":\"{}\",\"active_rev\":\"{}\",\"catalog_epoch\":{},\"live_docs\":{},\"compacted\":{},\"up_to_date\":{}}}",
+                escape_json(&o.pack_id),
+                escape_json(&o.active_rev),
+                o.catalog_epoch,
+                o.live_docs,
+                o.compacted,
+                o.was_already_up_to_date,
+            );
+        }
+        println!("]}}");
+    } else {
+        for o in &outcomes {
+            println!(
+                "SYNC OK pack={} rev={} epoch={} live_docs={} compacted={} up_to_date={}",
+                o.pack_id,
+                o.active_rev,
+                o.catalog_epoch,
+                o.live_docs,
+                o.compacted,
+                o.was_already_up_to_date,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_fetch(args: &[String]) -> Result<(), String> {
+    let mut url: Option<String> = None;
+    let mut anchor: Option<String> = None;
+    let mut max_chars: usize = DEFAULT_MAX_CHARS;
+    let mut respect_robots = true;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--anchor" => anchor = Some(next_val(args, &mut i, "--anchor")?.to_owned()),
+            "--max-chars" => {
+                max_chars = next_val(args, &mut i, "--max-chars")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --max-chars integer".to_owned())?;
+            }
+            "--ignore-robots" => respect_robots = false,
+            "--json" => json_output = true,
+            arg if arg.starts_with('-') => {
+                return Err(format!("unknown option '{arg}' for 'fetch'"));
+            }
+            u => {
+                if url.is_some() {
+                    return Err("only one <url> positional argument is allowed".to_owned());
+                }
+                url = Some(u.to_owned());
+            }
+        }
+        i += 1;
+    }
+
+    let raw_url = url.ok_or_else(|| "missing <url> for 'seark fetch'".to_owned())?;
+    if anchor.is_none()
+        && let Some((_, frag)) = raw_url.split_once('#')
+        && !frag.is_empty()
+    {
+        anchor = Some(frag.to_owned());
+    }
+
+    let mut fetcher = GroundingFetcher::default();
+    let doc = fetcher
+        .fetch_cli_url(
+            &raw_url,
+            &FetchOptions {
+                anchor,
+                max_chars,
+                respect_robots_txt: respect_robots,
+                ..FetchOptions::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+    if json_output {
+        println!(
+            "{{\"final_url\":\"{}\",\"status\":{},\"content_type\":\"{}\",\"title\":\"{}\",\"redirect_hops\":{},\"trust_level\":\"{}\",\"content\":\"{}\"}}",
+            escape_json(&doc.final_url),
+            doc.status,
+            escape_json(&doc.content_type),
+            escape_json(&doc.title),
+            doc.redirect_hops,
+            escape_json(doc.trust_level),
+            escape_json(&doc.extracted_text),
+        );
+    } else {
+        println!(
+            "FETCH OK [{}] status={} hops={} title=\"{}\"",
+            doc.trust_level, doc.status, doc.redirect_hops, doc.title
+        );
+        println!("URL: {}", doc.final_url);
+        println!("{}", doc.extracted_text);
+    }
+    Ok(())
+}
+
+fn cmd_mcp(args: &[String]) -> Result<(), String> {
+    let mut http_bind: Option<String> = None;
+    let mut stdio_mode = true;
+    let mut base_paths: Vec<PathBuf> = Vec::new();
+    let mut delta_paths: Vec<PathBuf> = Vec::new();
+    let mut tombstones_path: Option<PathBuf> = None;
+    let mut store_dir: Option<PathBuf> = None;
+    let mut use_workspace_hints = false;
+    let mut workspace_dir = PathBuf::from(".");
+    let mut offline_only = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--stdio" => {
+                stdio_mode = true;
+                http_bind = None;
+            }
+            "--http" => {
+                stdio_mode = false;
+                let bind = if args.get(i + 1).is_some_and(|next| !next.starts_with('-')) {
+                    next_val(args, &mut i, "--http")?.to_owned()
+                } else {
+                    "127.0.0.1:29484".to_owned()
+                };
+                http_bind = Some(bind);
+            }
+            "--packs" | "--pack" => {
+                for p in next_val(args, &mut i, "--packs")?
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    base_paths.push(PathBuf::from(p.trim()));
+                }
+            }
+            "--delta" => delta_paths.push(PathBuf::from(next_val(args, &mut i, "--delta")?)),
+            "--tombstones" => {
+                tombstones_path = Some(PathBuf::from(next_val(args, &mut i, "--tombstones")?))
+            }
+            "--store" => store_dir = Some(PathBuf::from(next_val(args, &mut i, "--store")?)),
+            "--workspace-hints" => use_workspace_hints = true,
+            "--workspace-dir" => {
+                workspace_dir = PathBuf::from(next_val(args, &mut i, "--workspace-dir")?)
+            }
+            "--offline" => offline_only = true,
+            other => return Err(format!("unknown option '{other}' for 'mcp'")),
+        }
+        i += 1;
+    }
+
+    if (!delta_paths.is_empty() || tombstones_path.is_some()) && base_paths.len() > 1 {
+        return Err("--delta / --tombstones apply to a single base pack in --packs".to_owned());
+    }
+
+    let workspace_hints = if use_workspace_hints {
+        Some(
+            resolve_workspace_hints(&workspace_dir)
+                .map_err(|e| format!("failed to resolve workspace hints: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    let mut raw_entries: Vec<(String, Option<String>, VerifiedPackBundle)> = Vec::new();
+    for (idx, bp) in base_paths.iter().enumerate() {
+        let deltas_slice: &[PathBuf] = if idx == 0 { &delta_paths } else { &[] };
+        let tb_ref = if idx == 0 {
+            tombstones_path.as_deref()
+        } else {
+            None
+        };
+        let label = bp
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("pack")
+            .to_owned();
+        let bundle = VerifiedPackBundle::open_fast_mount(bp, deltas_slice, tb_ref)
+            .map_err(|e| e.to_string())?;
+        raw_entries.push((label, None, bundle));
+    }
+
+    if let Some(ref sdir) = store_dir {
+        let store_mounted = load_store_bundles(sdir, workspace_hints.as_ref())?;
+        for m in store_mounted {
+            raw_entries.push((m.pack_id, Some(m.active_rev.rev), m.bundle));
+        }
+    }
+
+    let mut descriptors = Vec::with_capacity(raw_entries.len());
+    for (label, active_rev, bundle) in &raw_entries {
+        let mount = mount_bundle_view(bundle)?;
+        descriptors.push(MountedPackDescriptor {
+            label: label.clone(),
+            active_rev: active_rev.clone(),
+            report: bundle.report().clone(),
+            mount,
+        });
+    }
+
+    let config = McpServerConfig {
+        now_epoch_days: current_epoch_days(),
+        workspace_hints,
+        ..McpServerConfig::default()
+    };
+    let kernels = simd_search_kernels();
+
+    if offline_only {
+        let mut engine = McpEngine::new(&descriptors, kernels, config, NoopOfflineFetcher);
+        if stdio_mode {
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            serve_stdio(stdin.lock(), stdout.lock(), &mut engine).map_err(|e| e.to_string())
+        } else {
+            let bind = http_bind.as_deref().unwrap_or("127.0.0.1:29484");
+            serve_http(bind, &mut engine, None).map_err(|e| e.to_string())
+        }
+    } else {
+        let mut engine = McpEngine::new(
+            &descriptors,
+            kernels,
+            config,
+            LiveGroundingFetcher::default(),
+        );
+        if stdio_mode {
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            serve_stdio(stdin.lock(), stdout.lock(), &mut engine).map_err(|e| e.to_string())
+        } else {
+            let bind = http_bind.as_deref().unwrap_or("127.0.0.1:29484");
+            serve_http(bind, &mut engine, None).map_err(|e| e.to_string())
+        }
+    }
 }
 
 fn escape_json(s: &str) -> String {
@@ -1235,6 +1794,21 @@ mod tests {
             "--json".into(),
         ])
         .expect("search bundle");
+
+        let compacted_out = dir.join("compacted.srk");
+        cmd_pack_compact(&[
+            base_full.to_string_lossy().into(),
+            "--delta".into(),
+            delta_full.to_string_lossy().into(),
+            "--tombstones".into(),
+            tb_bin.to_string_lossy().into(),
+            "--out".into(),
+            compacted_out.to_string_lossy().into(),
+            "--if-needed".into(),
+            "--json".into(),
+        ])
+        .expect("compact bundle");
+        assert!(compacted_out.is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

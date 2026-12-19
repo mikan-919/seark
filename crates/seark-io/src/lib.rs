@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod fetcher;
+pub mod registry;
 pub mod rustdoc_ingest;
 pub mod workspace_hints;
 

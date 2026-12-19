@@ -1,0 +1,1648 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Dual-transport (`--stdio` & `--http 127.0.0.1:29484`) zero-dependency MCP
+//! server enforcing P2 (`OverlayTombstones::admit`) and P6 (`SessionApprovedUrl`)
+//! proof witnesses (`#![forbid(unsafe_code)]`, `std`-only).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
+
+use seark_core::hash::xxh3_64;
+use seark_core::l1_engine::{PackMount, SearchKernels, SearchParams, search_packs_with_kernels};
+use seark_core::mcp_session::{
+    DEFAULT_SESSION_ALLOWLIST_CAPACITY, SessionAllowlist, SessionApprovedUrl, canonicalize_http_url,
+};
+use seark_core::section_codec::{MetaSectionView, decode_body_chunk};
+use seark_core::srk_format::SectionKind;
+use seark_core::tombstone::DocRef;
+use seark_io::BundleVerifyReport;
+use seark_io::fetcher::{FetchOptions, GroundingFetcher};
+use seark_io::workspace_hints::WorkspaceHints;
+
+use crate::json_rpc::{
+    JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JsonRpcId, JsonRpcRequest, JsonValue,
+    decode_jsonrpc_request, jsonrpc_err, jsonrpc_ok, parse_json,
+};
+
+const MAX_HTTP_SESSIONS: usize = 64;
+const MAX_MCP_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_KEEPALIVE_REQUESTS_PER_CONN: usize = 100;
+const STDIO_SESSION_KEY: &str = "stdio-local";
+
+/// External page returned by an [`McpPageFetcher`].
+#[derive(Clone, Debug)]
+pub struct ExternalFetchedPage {
+    pub final_url: String,
+    pub title: String,
+    pub content_type: String,
+    pub extracted_text: String,
+    pub trust_level: &'static str,
+}
+
+/// Bridge for fetching external pages strictly gated by a P6 [`SessionApprovedUrl`] witness.
+pub trait McpPageFetcher {
+    fn fetch_session_url(
+        &mut self,
+        approved: &SessionApprovedUrl,
+        anchor: Option<&str>,
+        max_chars: usize,
+    ) -> Result<ExternalFetchedPage, String>;
+}
+
+/// Offline-only fetcher (`--offline` mode & offline unit tests).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopOfflineFetcher;
+
+impl McpPageFetcher for NoopOfflineFetcher {
+    fn fetch_session_url(
+        &mut self,
+        _approved: &SessionApprovedUrl,
+        _anchor: Option<&str>,
+        _max_chars: usize,
+    ) -> Result<ExternalFetchedPage, String> {
+        Err("live network fetch is disabled in --offline mode".to_owned())
+    }
+}
+
+/// Production P5 SSRF-guarded fetcher backed by [`seark_io::fetcher::GroundingFetcher`].
+#[derive(Default)]
+pub struct LiveGroundingFetcher(pub GroundingFetcher);
+
+impl McpPageFetcher for LiveGroundingFetcher {
+    fn fetch_session_url(
+        &mut self,
+        approved: &SessionApprovedUrl,
+        anchor: Option<&str>,
+        max_chars: usize,
+    ) -> Result<ExternalFetchedPage, String> {
+        let opts = FetchOptions {
+            anchor: anchor.filter(|s| !s.is_empty()).map(ToOwned::to_owned),
+            max_chars,
+            ..FetchOptions::default()
+        };
+        let doc = self
+            .0
+            .fetch_approved(approved, &opts)
+            .map_err(|e| e.to_string())?;
+        Ok(ExternalFetchedPage {
+            final_url: doc.final_url,
+            title: doc.title,
+            content_type: doc.content_type,
+            extracted_text: doc.extracted_text,
+            trust_level: doc.trust_level,
+        })
+    }
+}
+
+/// Mounted `.srk` bundle metadata and view exposed to the MCP engine.
+pub struct MountedPackDescriptor<'a> {
+    pub label: String,
+    pub active_rev: Option<String>,
+    pub report: BundleVerifyReport,
+    pub mount: PackMount<'a>,
+}
+
+/// Runtime configuration for [`McpEngine`].
+#[derive(Clone, Debug)]
+pub struct McpServerConfig {
+    pub allowlist_capacity: usize,
+    pub default_top_k: usize,
+    pub default_max_per_url: usize,
+    pub now_epoch_days: u16,
+    pub workspace_hints: Option<WorkspaceHints>,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            allowlist_capacity: DEFAULT_SESSION_ALLOWLIST_CAPACITY,
+            default_top_k: 5,
+            default_max_per_url: 2,
+            now_epoch_days: 20_500,
+            workspace_hints: None,
+        }
+    }
+}
+
+/// Stateful MCP request processor maintaining bounded per-session P6 URL allowlists.
+pub struct McpEngine<'a, F: McpPageFetcher> {
+    packs: &'a [MountedPackDescriptor<'a>],
+    mount_slice: Vec<PackMount<'a>>,
+    kernels: SearchKernels<'a>,
+    config: McpServerConfig,
+    fetcher: F,
+    sessions: BTreeMap<String, SessionAllowlist>,
+    session_order: VecDeque<String>,
+    next_session_nonce: u64,
+}
+
+impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
+    #[must_use]
+    pub fn new(
+        packs: &'a [MountedPackDescriptor<'a>],
+        kernels: SearchKernels<'a>,
+        config: McpServerConfig,
+        fetcher: F,
+    ) -> Self {
+        let mount_slice = packs.iter().map(|d| d.mount.clone()).collect();
+        Self {
+            packs,
+            mount_slice,
+            kernels,
+            config,
+            fetcher,
+            sessions: BTreeMap::new(),
+            session_order: VecDeque::new(),
+            next_session_nonce: 1,
+        }
+    }
+
+    pub fn mint_http_session_id(&mut self) -> String {
+        let n = self.next_session_nonce;
+        self.next_session_nonce = self.next_session_nonce.wrapping_add(1);
+        let h = xxh3_64(&n.to_le_bytes());
+        format!("seark-sess-{n:04x}-{h:016x}")
+    }
+
+    fn session_allowlist_mut(&mut self, session_key: &str) -> &mut SessionAllowlist {
+        if !self.sessions.contains_key(session_key) {
+            while self.sessions.len() >= MAX_HTTP_SESSIONS {
+                if let Some(oldest) = self.session_order.pop_front() {
+                    if oldest != STDIO_SESSION_KEY {
+                        self.sessions.remove(&oldest);
+                    } else {
+                        self.session_order.push_back(oldest);
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let sid = xxh3_64(session_key.as_bytes());
+            self.sessions.insert(
+                session_key.to_owned(),
+                SessionAllowlist::new(sid, self.config.allowlist_capacity),
+            );
+            self.session_order.push_back(session_key.to_owned());
+        }
+        self.sessions
+            .get_mut(session_key)
+            .expect("inserted session")
+    }
+
+    /// Processes a raw JSON-RPC 2.0 UTF-8 payload for `session_key`.
+    /// Returns `None` for valid JSON-RPC Notifications (messages without `"id"`).
+    pub fn handle_raw_json(&mut self, session_key: &str, raw_json: &str) -> Option<JsonValue> {
+        let val = match parse_json(raw_json) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(jsonrpc_err(
+                    &JsonRpcId::Null,
+                    JSONRPC_PARSE_ERROR,
+                    &e.to_string(),
+                    None,
+                ));
+            }
+        };
+
+        let req = match decode_jsonrpc_request(&val) {
+            Ok(r) => r,
+            Err((id_opt, msg)) => {
+                let id = id_opt.unwrap_or(JsonRpcId::Null);
+                return Some(jsonrpc_err(&id, JSONRPC_INVALID_REQUEST, &msg, None));
+            }
+        };
+
+        self.dispatch_request(session_key, req)
+    }
+
+    fn dispatch_request(&mut self, session_key: &str, req: JsonRpcRequest) -> Option<JsonValue> {
+        let Some(ref id) = req.id else {
+            // JSON-RPC 2.0 notification (`notifications/initialized`, `notifications/cancelled`, etc.)
+            return None;
+        };
+
+        match req.method.as_str() {
+            "initialize" => Some(jsonrpc_ok(id, self.handle_initialize(&req.params))),
+            "ping" => Some(jsonrpc_ok(id, JsonValue::Object(BTreeMap::new()))),
+            "tools/list" => Some(jsonrpc_ok(id, self.handle_tools_list())),
+            "tools/call" => Some(self.handle_tools_call(session_key, id, &req.params)),
+            _ => Some(jsonrpc_err(
+                id,
+                JSONRPC_METHOD_NOT_FOUND,
+                &format!("unknown MCP method '{}'", req.method),
+                None,
+            )),
+        }
+    }
+
+    fn handle_initialize(&mut self, params: &JsonValue) -> JsonValue {
+        let requested_ver = params
+            .get("protocolVersion")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("2024-11-05");
+        let negotiated = match requested_ver {
+            "2025-03-26" => "2025-03-26",
+            _ => "2024-11-05",
+        };
+        JsonValue::obj([
+            ("protocolVersion", JsonValue::Str(negotiated.to_owned())),
+            (
+                "capabilities",
+                JsonValue::obj([(
+                    "tools",
+                    JsonValue::obj([("listChanged", JsonValue::Bool(false))]),
+                )]),
+            ),
+            (
+                "serverInfo",
+                JsonValue::obj([
+                    ("name", JsonValue::Str("seark".to_owned())),
+                    (
+                        "version",
+                        JsonValue::Str(env!("CARGO_PKG_VERSION").to_owned()),
+                    ),
+                ]),
+            ),
+        ])
+    }
+
+    fn handle_tools_list(&self) -> JsonValue {
+        let tools = vec![
+            tool_schema(
+                "seark_search",
+                "Local-first L1 3-channel hybrid search (Dense RaBitQ/SQ4 + Sparse BMW + Identifier exact/suffix) over verified .srk packs. Automatically registers returned HTTP(S) URLs into this MCP session's P6 allowlist.",
+                JsonValue::obj([
+                    (
+                        "query",
+                        prop_schema(
+                            "string",
+                            "Search query (identifiers, error codes, or natural language)",
+                        ),
+                    ),
+                    (
+                        "top_k",
+                        prop_schema("integer", "Maximum results to return (1..=50, default 5)"),
+                    ),
+                    (
+                        "max_per_url",
+                        prop_schema("integer", "Maximum chunks per canonical URL (default 2)"),
+                    ),
+                    (
+                        "scope",
+                        prop_schema("string", "Optional hard scope_tag filter"),
+                    ),
+                    (
+                        "prefer_scope",
+                        prop_schema("string", "Optional soft-boosted scope_tag"),
+                    ),
+                ]),
+                &["query"],
+            ),
+            tool_schema(
+                "seark_read_chunk",
+                "Reads a grounded chunk offline from a local full_text .srk pack by (pack_id_hash, gen_id, local_doc_id) or URL, enforcing P2 tombstone exclusion.",
+                JsonValue::obj([
+                    (
+                        "pack_id_hash",
+                        prop_schema("string", "16-char hex pack_id_hash from search hit"),
+                    ),
+                    ("gen_id", prop_schema("integer", "Generation ID (u16)")),
+                    (
+                        "local_doc_id",
+                        prop_schema("integer", "Local document ID within generation (u32)"),
+                    ),
+                    (
+                        "url",
+                        prop_schema(
+                            "string",
+                            "Alternative lookup by canonical URL (with optional #anchor)",
+                        ),
+                    ),
+                    (
+                        "max_chars",
+                        prop_schema(
+                            "integer",
+                            "Maximum body characters to return (default 4000)",
+                        ),
+                    ),
+                ]),
+                &[],
+            ),
+            tool_schema(
+                "seark_read_page",
+                "Reads full grounded page or anchor section for a URL previously returned by seark_search in this session (enforces P6 SessionApprovedUrl witness + offline full_text .srk priority + P5 SSRF-guarded live fetch fallback).",
+                JsonValue::obj([
+                    (
+                        "url",
+                        prop_schema(
+                            "string",
+                            "HTTP(S) URL previously returned by seark_search in this session",
+                        ),
+                    ),
+                    (
+                        "anchor",
+                        prop_schema("string", "Optional section/method anchor ID"),
+                    ),
+                    (
+                        "max_chars",
+                        prop_schema("integer", "Maximum characters to extract (default 4000)"),
+                    ),
+                    (
+                        "prefer_offline",
+                        prop_schema(
+                            "boolean",
+                            "Serve from mounted full_text .srk pack first if available (default true)",
+                        ),
+                    ),
+                ]),
+                &["url"],
+            ),
+            tool_schema(
+                "seark_pack_status",
+                "Returns mounted .srk pack inventory, active revisions, live/deleted document counts, 15% compaction flags, session allowlist size, and workspace hints.",
+                JsonValue::Object(BTreeMap::new()),
+                &[],
+            ),
+        ];
+        JsonValue::obj([("tools", JsonValue::Array(tools))])
+    }
+
+    fn handle_tools_call(
+        &mut self,
+        session_key: &str,
+        id: &JsonRpcId,
+        params: &JsonValue,
+    ) -> JsonValue {
+        let Some(tool_name) = params.get("name").and_then(JsonValue::as_str) else {
+            return jsonrpc_err(
+                id,
+                JSONRPC_INVALID_PARAMS,
+                "tools/call requires string 'name'",
+                None,
+            );
+        };
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| JsonValue::Object(BTreeMap::new()));
+
+        let outcome = match tool_name {
+            "seark_search" | "search" => self.tool_search(session_key, &args),
+            "seark_read_chunk" | "read_chunk" => self.tool_read_chunk(&args),
+            "seark_read_page" | "read_page" => self.tool_read_page(session_key, &args),
+            "seark_pack_status" | "pack_status" => Ok(self.tool_pack_status(session_key)),
+            _ => {
+                return jsonrpc_err(
+                    id,
+                    JSONRPC_INVALID_PARAMS,
+                    &format!("unknown tool '{tool_name}'"),
+                    None,
+                );
+            }
+        };
+
+        match outcome {
+            Ok(payload) => jsonrpc_ok(id, mcp_tool_result(&payload.to_json_string(), false)),
+            Err(err_msg) => {
+                let err_json = JsonValue::obj([("error", JsonValue::Str(err_msg))]);
+                jsonrpc_ok(id, mcp_tool_result(&err_json.to_json_string(), true))
+            }
+        }
+    }
+
+    fn tool_search(&mut self, session_key: &str, args: &JsonValue) -> Result<JsonValue, String> {
+        let query = args
+            .get("query")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .ok_or_else(|| "missing non-empty 'query' string".to_owned())?
+            .to_owned();
+
+        if self.mount_slice.is_empty() {
+            return Err("no .srk packs are currently mounted".to_owned());
+        }
+
+        let top_k = args
+            .get("top_k")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(self.config.default_top_k)
+            .clamp(1, 50);
+        let max_per_url = args
+            .get("max_per_url")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(self.config.default_max_per_url)
+            .clamp(1, 10);
+        let hard_scope_tag = args
+            .get("scope")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let preferred_scope_tag = args
+            .get("prefer_scope")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                self.config
+                    .workspace_hints
+                    .as_ref()
+                    .and_then(|h| h.preferred_scope.clone())
+            });
+
+        let search_params = SearchParams {
+            query: query.clone(),
+            top_k,
+            max_per_url,
+            now_epoch_days: self.config.now_epoch_days,
+            hard_scope_tag,
+            preferred_scope_tag,
+        };
+
+        let resp = search_packs_with_kernels(&self.mount_slice, &search_params, self.kernels)
+            .map_err(|e| format!("L1 search failed: {e}"))?;
+
+        let mut urls_to_register = Vec::with_capacity(resp.hits.len());
+        let mut hits_json = Vec::with_capacity(resp.hits.len());
+
+        for (idx, h) in resp.hits.iter().enumerate() {
+            urls_to_register.push(h.meta.url.clone());
+            let full_url = if h.meta.anchor.is_empty() {
+                h.meta.url.clone()
+            } else {
+                format!("{}#{}", h.meta.url, h.meta.anchor)
+            };
+            let dref = h.doc.get();
+            let mut hit_map = BTreeMap::new();
+            hit_map.insert("rank".to_owned(), JsonValue::Uint((idx + 1) as u64));
+            hit_map.insert(
+                "score_q16".to_owned(),
+                JsonValue::Uint(u64::from(h.score_q16.raw())),
+            );
+            hit_map.insert(
+                "dense_q16".to_owned(),
+                JsonValue::Uint(u64::from(h.dense_q16.raw())),
+            );
+            hit_map.insert(
+                "sparse_q16".to_owned(),
+                JsonValue::Uint(u64::from(h.sparse_q16.raw())),
+            );
+            hit_map.insert(
+                "ident_q16".to_owned(),
+                JsonValue::Uint(u64::from(h.ident_q16.raw())),
+            );
+            hit_map.insert(
+                "fresh_q16".to_owned(),
+                JsonValue::Uint(u64::from(h.fresh_q16.raw())),
+            );
+            hit_map.insert("url".to_owned(), JsonValue::Str(h.meta.url.clone()));
+            hit_map.insert("anchor".to_owned(), JsonValue::Str(h.meta.anchor.clone()));
+            hit_map.insert("full_url".to_owned(), JsonValue::Str(full_url));
+            hit_map.insert("title".to_owned(), JsonValue::Str(h.meta.title.clone()));
+            hit_map.insert(
+                "breadcrumb".to_owned(),
+                JsonValue::Str(h.meta.breadcrumb.clone()),
+            );
+            hit_map.insert(
+                "doc_type".to_owned(),
+                JsonValue::Str(h.meta.doc_type.clone()),
+            );
+            hit_map.insert(
+                "scope_tag".to_owned(),
+                JsonValue::Str(h.meta.scope_tag.clone()),
+            );
+            hit_map.insert(
+                "pack_id_hash".to_owned(),
+                JsonValue::Str(format!("{:016x}", h.pack_id_hash)),
+            );
+            hit_map.insert("gen_id".to_owned(), JsonValue::Uint(u64::from(dref.gen_id)));
+            hit_map.insert(
+                "local_doc_id".to_owned(),
+                JsonValue::Uint(u64::from(dref.local_doc_id)),
+            );
+            hit_map.insert(
+                "trust_level".to_owned(),
+                JsonValue::Str("verified_local_pack".to_owned()),
+            );
+            if let Some(ref body) = h.body {
+                hit_map.insert("body".to_owned(), JsonValue::Str(body.clone()));
+            }
+            hits_json.push(JsonValue::Object(hit_map));
+        }
+
+        // Register all canonical HTTP(S) hit URLs in this session's P6 allowlist.
+        let allowlist = self.session_allowlist_mut(session_key);
+        let mut registered = 0u64;
+        for u in &urls_to_register {
+            if allowlist.register_search_result_url(u).is_ok() {
+                registered += 1;
+            }
+        }
+
+        Ok(JsonValue::obj([
+            ("query", JsonValue::Str(query)),
+            ("has_identifiers", JsonValue::Bool(resp.has_identifiers)),
+            (
+                "live_candidates",
+                JsonValue::Uint(resp.live_candidate_count as u64),
+            ),
+            ("l2_fallback", JsonValue::Bool(resp.should_fallback_to_l2)),
+            ("session_registered_urls", JsonValue::Uint(registered)),
+            (
+                "timings_us",
+                JsonValue::obj([
+                    ("stage1", JsonValue::Uint(resp.timings.stage1_us)),
+                    ("stage2", JsonValue::Uint(resp.timings.stage2_us)),
+                    ("stage3", JsonValue::Uint(resp.timings.stage3_us)),
+                    ("total", JsonValue::Uint(resp.timings.total_us)),
+                ]),
+            ),
+            ("hits", JsonValue::Array(hits_json)),
+        ]))
+    }
+
+    fn tool_read_chunk(&self, args: &JsonValue) -> Result<JsonValue, String> {
+        let max_chars = args
+            .get("max_chars")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(4_000)
+            .clamp(64, 32_768);
+
+        if let Some(raw_url) = args
+            .get("url")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let (base_url, frag) = raw_url
+                .split_once('#')
+                .map_or((raw_url, ""), |(b, f)| (b, f));
+            let explicit_anchor = args
+                .get("anchor")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(frag);
+            let target_norm =
+                canonicalize_http_url(base_url).unwrap_or_else(|_| base_url.to_ascii_lowercase());
+
+            for desc in self.packs {
+                for g_view in &desc.mount.generations {
+                    let hdr = g_view.header();
+                    let Some(meta_slice) = g_view
+                        .section_slice(SectionKind::CompactMetadata)
+                        .map_err(|e| e.to_string())?
+                    else {
+                        continue;
+                    };
+                    let meta_view =
+                        MetaSectionView::parse(meta_slice).map_err(|e| e.to_string())?;
+                    for doc_id in 0..hdr.num_docs {
+                        // P2 mandatory live admission gate!
+                        if desc
+                            .mount
+                            .tombstones
+                            .admit(DocRef {
+                                gen_id: hdr.generation_id,
+                                local_doc_id: doc_id,
+                            })
+                            .is_none()
+                        {
+                            continue;
+                        }
+                        let meta = meta_view
+                            .decode_doc_meta(doc_id)
+                            .map_err(|e| e.to_string())?;
+                        let doc_norm = canonicalize_http_url(&meta.url)
+                            .unwrap_or_else(|_| meta.url.to_ascii_lowercase());
+                        if doc_norm == target_norm
+                            && (explicit_anchor.is_empty() || meta.anchor == explicit_anchor)
+                        {
+                            let body = if let Some(bs) = g_view
+                                .section_slice(SectionKind::BodyChunks)
+                                .map_err(|e| e.to_string())?
+                            {
+                                Some(truncate_utf8(
+                                    &decode_body_chunk(bs, doc_id).map_err(|e| e.to_string())?,
+                                    max_chars,
+                                ))
+                            } else {
+                                None
+                            };
+                            return Ok(format_chunk_json(
+                                desc.mount.pack_id_hash,
+                                hdr.generation_id,
+                                doc_id,
+                                &meta,
+                                body,
+                            ));
+                        }
+                    }
+                }
+            }
+            return Err("no live (non-tombstoned) chunk matched requested URL".to_owned());
+        }
+
+        let pack_hash_opt = match args.get("pack_id_hash").and_then(JsonValue::as_str) {
+            Some(hex_str) if !hex_str.is_empty() => Some(
+                u64::from_str_radix(hex_str.trim_start_matches("0x"), 16)
+                    .map_err(|_| "invalid hex 'pack_id_hash'".to_owned())?,
+            ),
+            _ => None,
+        };
+        let gen_id = u16::try_from(
+            args.get("gen_id")
+                .and_then(JsonValue::as_u64)
+                .ok_or_else(|| {
+                    "provide either 'url' or ('gen_id' and 'local_doc_id')".to_owned()
+                })?,
+        )
+        .map_err(|_| "gen_id out of u16 range".to_owned())?;
+        let local_doc_id = u32::try_from(
+            args.get("local_doc_id")
+                .and_then(JsonValue::as_u64)
+                .ok_or_else(|| "missing 'local_doc_id'".to_owned())?,
+        )
+        .map_err(|_| "local_doc_id out of u32 range".to_owned())?;
+
+        for desc in self.packs {
+            if let Some(wanted) = pack_hash_opt
+                && desc.mount.pack_id_hash != wanted
+            {
+                continue;
+            }
+            // P2 mandatory live admission gate!
+            let Some(live_ref) = desc.mount.tombstones.admit(DocRef {
+                gen_id,
+                local_doc_id,
+            }) else {
+                continue;
+            };
+            let Some(g_view) = desc
+                .mount
+                .generations
+                .iter()
+                .find(|g| g.header().generation_id == live_ref.get().gen_id)
+            else {
+                continue;
+            };
+            let meta_slice = g_view
+                .section_slice(SectionKind::CompactMetadata)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "pack missing CompactMetadata section".to_owned())?;
+            let meta = MetaSectionView::parse(meta_slice)
+                .and_then(|mv| mv.decode_doc_meta(local_doc_id))
+                .map_err(|e| e.to_string())?;
+            let body = if let Some(bs) = g_view
+                .section_slice(SectionKind::BodyChunks)
+                .map_err(|e| e.to_string())?
+            {
+                Some(truncate_utf8(
+                    &decode_body_chunk(bs, local_doc_id).map_err(|e| e.to_string())?,
+                    max_chars,
+                ))
+            } else {
+                None
+            };
+            return Ok(format_chunk_json(
+                desc.mount.pack_id_hash,
+                gen_id,
+                local_doc_id,
+                &meta,
+                body,
+            ));
+        }
+
+        Err("P2 tombstone exclusion: requested document is deleted or does not exist".to_owned())
+    }
+
+    fn tool_read_page(&mut self, session_key: &str, args: &JsonValue) -> Result<JsonValue, String> {
+        let raw_url = args
+            .get("url")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing required 'url' string".to_owned())?;
+
+        let inline_frag = raw_url
+            .split_once('#')
+            .map(|(_, frag)| frag)
+            .filter(|f| !f.is_empty());
+        let anchor_opt: Option<String> = args
+            .get("anchor")
+            .and_then(JsonValue::as_str)
+            .filter(|a| !a.is_empty())
+            .or(inline_frag)
+            .map(ToOwned::to_owned);
+        let max_chars = args
+            .get("max_chars")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(4_000)
+            .clamp(64, 32_768);
+        let prefer_offline = args
+            .get("prefer_offline")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+
+        // P6 MANDATORY WITNESS GATE: Reject any URL not registered by `seark_search` in this session!
+        let approved: SessionApprovedUrl = self
+            .session_allowlist_mut(session_key)
+            .authorize(raw_url)
+            .map_err(|e| format!("P6 session allowlist violation: {e}"))?;
+
+        if prefer_offline
+            && let Some((title, assembled, chunk_count)) =
+                self.try_read_offline_page(&approved, anchor_opt.as_deref(), max_chars)?
+        {
+            return Ok(JsonValue::obj([
+                ("url", JsonValue::Str(approved.as_str().to_owned())),
+                ("anchor", JsonValue::Str(anchor_opt.unwrap_or_default())),
+                ("title", JsonValue::Str(title)),
+                ("source", JsonValue::Str("local_srk_pack".to_owned())),
+                (
+                    "trust_level",
+                    JsonValue::Str("verified_local_pack".to_owned()),
+                ),
+                ("chunks_merged", JsonValue::Uint(chunk_count as u64)),
+                ("content", JsonValue::Str(assembled)),
+            ]));
+        }
+
+        let fetched =
+            self.fetcher
+                .fetch_session_url(&approved, anchor_opt.as_deref(), max_chars)?;
+        Ok(JsonValue::obj([
+            ("url", JsonValue::Str(fetched.final_url)),
+            ("anchor", JsonValue::Str(anchor_opt.unwrap_or_default())),
+            ("title", JsonValue::Str(fetched.title)),
+            ("content_type", JsonValue::Str(fetched.content_type)),
+            ("source", JsonValue::Str("live_fetch".to_owned())),
+            (
+                "trust_level",
+                JsonValue::Str(fetched.trust_level.to_owned()),
+            ),
+            ("content", JsonValue::Str(fetched.extracted_text)),
+        ]))
+    }
+
+    fn try_read_offline_page(
+        &self,
+        approved: &SessionApprovedUrl,
+        anchor: Option<&str>,
+        max_chars: usize,
+    ) -> Result<Option<(String, String, usize)>, String> {
+        let mut exact_matches: Vec<(String, String)> = Vec::new();
+        let mut page_matches: Vec<(String, String)> = Vec::new();
+
+        for desc in self.packs {
+            for g_view in &desc.mount.generations {
+                let hdr = g_view.header();
+                if !hdr.flags.has_body_chunks() {
+                    continue;
+                }
+                let Some(meta_slice) = g_view
+                    .section_slice(SectionKind::CompactMetadata)
+                    .map_err(|e| e.to_string())?
+                else {
+                    continue;
+                };
+                let Some(body_slice) = g_view
+                    .section_slice(SectionKind::BodyChunks)
+                    .map_err(|e| e.to_string())?
+                else {
+                    continue;
+                };
+                let meta_view = MetaSectionView::parse(meta_slice).map_err(|e| e.to_string())?;
+
+                for doc_id in 0..hdr.num_docs {
+                    if desc
+                        .mount
+                        .tombstones
+                        .admit(DocRef {
+                            gen_id: hdr.generation_id,
+                            local_doc_id: doc_id,
+                        })
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    let meta = meta_view
+                        .decode_doc_meta(doc_id)
+                        .map_err(|e| e.to_string())?;
+                    let Ok(canon) = canonicalize_http_url(&meta.url) else {
+                        continue;
+                    };
+                    if canon != approved.as_str() {
+                        continue;
+                    }
+                    let body = decode_body_chunk(body_slice, doc_id).map_err(|e| e.to_string())?;
+                    if let Some(wanted_anc) = anchor.filter(|a| !a.is_empty())
+                        && meta.anchor == wanted_anc
+                    {
+                        exact_matches.push((meta.title.clone(), body.clone()));
+                    }
+                    page_matches.push((meta.title, body));
+                }
+            }
+        }
+
+        let chosen = if !exact_matches.is_empty() {
+            exact_matches
+        } else if anchor.is_none_or(str::is_empty) && !page_matches.is_empty() {
+            page_matches
+        } else {
+            return Ok(None);
+        };
+
+        let title = chosen[0].0.clone();
+        let count = chosen.len();
+        let mut combined = String::new();
+        for (idx, (t, b)) in chosen.into_iter().enumerate() {
+            if idx > 0 {
+                combined.push_str("\n\n");
+            }
+            if count > 1 && !t.is_empty() {
+                combined.push_str("## ");
+                combined.push_str(&t);
+                combined.push('\n');
+            }
+            combined.push_str(&b);
+            if combined.chars().count() >= max_chars {
+                break;
+            }
+        }
+        Ok(Some((title, truncate_utf8(&combined, max_chars), count)))
+    }
+
+    fn tool_pack_status(&mut self, session_key: &str) -> JsonValue {
+        let mut pack_items = Vec::with_capacity(self.packs.len());
+        for desc in self.packs {
+            let base_hdr = desc.mount.generations.first().map(|g| g.header());
+            let has_body = base_hdr.is_some_and(|h| h.flags.has_body_chunks());
+            let has_fine = base_hdr.is_some_and(|h| h.flags.has_fine_dense());
+            let quant = base_hdr.map_or("unknown", |h| match h.dense_quant {
+                seark_core::srk_format::DenseQuant::Binary1b => "binary1b",
+                seark_core::srk_format::DenseQuant::RaBitQ => "rabitq",
+                seark_core::srk_format::DenseQuant::Sq4 => "sq4",
+                seark_core::srk_format::DenseQuant::Sq8 => "sq8",
+            });
+            pack_items.push(JsonValue::obj([
+                ("label", JsonValue::Str(desc.label.clone())),
+                (
+                    "active_rev",
+                    desc.active_rev
+                        .as_ref()
+                        .map_or(JsonValue::Null, |r| JsonValue::Str(r.clone())),
+                ),
+                (
+                    "pack_id_hash",
+                    JsonValue::Str(format!("{:016x}", desc.report.pack_id_hash)),
+                ),
+                (
+                    "base_docs",
+                    JsonValue::Uint(u64::from(desc.report.base_docs)),
+                ),
+                (
+                    "delta_count",
+                    JsonValue::Uint(desc.report.delta_count as u64),
+                ),
+                ("delta_docs", JsonValue::Uint(desc.report.delta_docs)),
+                ("deleted_docs", JsonValue::Uint(desc.report.deleted_docs)),
+                ("live_docs", JsonValue::Uint(desc.report.live_docs)),
+                (
+                    "compaction_needed",
+                    JsonValue::Bool(desc.report.compaction_needed),
+                ),
+                ("has_body_chunks", JsonValue::Bool(has_body)),
+                ("has_fine_dense", JsonValue::Bool(has_fine)),
+                ("dense_quant", JsonValue::Str(quant.to_owned())),
+            ]));
+        }
+
+        let hints_val = match &self.config.workspace_hints {
+            Some(h) => JsonValue::obj([
+                (
+                    "suggested_packs",
+                    JsonValue::Array(
+                        h.suggested_packs
+                            .iter()
+                            .map(|s| JsonValue::Str(s.clone()))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "preferred_scope",
+                    h.preferred_scope
+                        .as_ref()
+                        .map_or(JsonValue::Null, |s| JsonValue::Str(s.clone())),
+                ),
+                (
+                    "detected_packages",
+                    JsonValue::Uint(h.detected_packages.len() as u64),
+                ),
+            ]),
+            None => JsonValue::Null,
+        };
+
+        let allow = self.session_allowlist_mut(session_key);
+        let sid = allow.session_id();
+        let allow_len = allow.len() as u64;
+
+        JsonValue::obj([
+            ("pack_count", JsonValue::Uint(self.packs.len() as u64)),
+            ("packs", JsonValue::Array(pack_items)),
+            ("session_id", JsonValue::Str(format!("{sid:016x}"))),
+            ("session_allowlist_count", JsonValue::Uint(allow_len)),
+            ("workspace_hints", hints_val),
+        ])
+    }
+}
+
+fn format_chunk_json(
+    pack_id_hash: u64,
+    gen_id: u16,
+    local_doc_id: u32,
+    meta: &seark_core::section_codec::DecodedDocMeta,
+    body: Option<String>,
+) -> JsonValue {
+    JsonValue::obj([
+        (
+            "pack_id_hash",
+            JsonValue::Str(format!("{pack_id_hash:016x}")),
+        ),
+        ("gen_id", JsonValue::Uint(u64::from(gen_id))),
+        ("local_doc_id", JsonValue::Uint(u64::from(local_doc_id))),
+        ("url", JsonValue::Str(meta.url.clone())),
+        ("anchor", JsonValue::Str(meta.anchor.clone())),
+        ("title", JsonValue::Str(meta.title.clone())),
+        ("breadcrumb", JsonValue::Str(meta.breadcrumb.clone())),
+        ("doc_type", JsonValue::Str(meta.doc_type.clone())),
+        ("scope_tag", JsonValue::Str(meta.scope_tag.clone())),
+        (
+            "trust_level",
+            JsonValue::Str("verified_local_pack".to_owned()),
+        ),
+        ("body", body.map_or(JsonValue::Null, JsonValue::Str)),
+    ])
+}
+
+fn mcp_tool_result(json_text: &str, is_error: bool) -> JsonValue {
+    JsonValue::obj([
+        (
+            "content",
+            JsonValue::Array(vec![JsonValue::obj([
+                ("type", JsonValue::Str("text".to_owned())),
+                ("text", JsonValue::Str(json_text.to_owned())),
+            ])]),
+        ),
+        ("isError", JsonValue::Bool(is_error)),
+    ])
+}
+
+fn tool_schema(
+    name: &'static str,
+    description: &'static str,
+    properties: JsonValue,
+    required: &[&'static str],
+) -> JsonValue {
+    JsonValue::obj([
+        ("name", JsonValue::Str(name.to_owned())),
+        ("description", JsonValue::Str(description.to_owned())),
+        (
+            "inputSchema",
+            JsonValue::obj([
+                ("type", JsonValue::Str("object".to_owned())),
+                ("properties", properties),
+                (
+                    "required",
+                    JsonValue::Array(
+                        required
+                            .iter()
+                            .map(|r| JsonValue::Str((*r).to_owned()))
+                            .collect(),
+                    ),
+                ),
+            ]),
+        ),
+    ])
+}
+
+fn prop_schema(ty: &'static str, desc: &'static str) -> JsonValue {
+    JsonValue::obj([
+        ("type", JsonValue::Str(ty.to_owned())),
+        ("description", JsonValue::Str(desc.to_owned())),
+    ])
+}
+
+fn truncate_utf8(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => s[..idx].to_owned(),
+        None => s.to_owned(),
+    }
+}
+
+// ============================================================================
+// Transports: `--stdio` (Newline & Content-Length Auto-Framing) & `--http` Keep-Alive
+// ============================================================================
+
+/// Serves MCP JSON-RPC 2.0 over `reader` / `writer` (`--stdio`), automatically supporting
+/// both newline-delimited JSON-RPC frames and LSP-style `Content-Length: N` headers.
+pub fn serve_stdio<R: BufRead, W: Write, F: McpPageFetcher>(
+    mut reader: R,
+    mut writer: W,
+    engine: &mut McpEngine<'_, F>,
+) -> io::Result<()> {
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if trimmed.len() >= 15 && trimmed[..15].eq_ignore_ascii_case("content-length:") {
+            let len_str = trimmed[15..].trim();
+            let content_len: usize = len_str.parse().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length integer")
+            })?;
+            if content_len > MAX_MCP_MESSAGE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MCP stdio frame exceeds 4 MiB ceiling",
+                ));
+            }
+            // Drain remaining header lines up to empty line.
+            loop {
+                let mut hdr_line = String::new();
+                let hn = reader.read_line(&mut hdr_line)?;
+                if hn == 0 || hdr_line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body)?;
+            let payload_str = String::from_utf8(body).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "MCP frame is not valid UTF-8")
+            })?;
+            if let Some(resp_val) = engine.handle_raw_json(STDIO_SESSION_KEY, &payload_str) {
+                let encoded = resp_val.to_json_string();
+                write!(
+                    writer,
+                    "Content-Length: {}\r\n\r\n{}",
+                    encoded.len(),
+                    encoded
+                )?;
+                writer.flush()?;
+            }
+        } else if let Some(resp_val) = engine.handle_raw_json(STDIO_SESSION_KEY, trimmed) {
+            writeln!(writer, "{}", resp_val.to_json_string())?;
+            writer.flush()?;
+        }
+    }
+    Ok(())
+}
+
+/// Binds an HTTP/1.1 Keep-Alive MCP listener (default `127.0.0.1:29484`).
+pub fn serve_http<F: McpPageFetcher>(
+    bind_addr: &str,
+    engine: &mut McpEngine<'_, F>,
+    max_requests: Option<usize>,
+) -> io::Result<()> {
+    let listener = TcpListener::bind(bind_addr)?;
+    serve_http_on_listener(&listener, engine, max_requests)
+}
+
+/// Serves HTTP/1.1 Keep-Alive MCP requests on an already-bound [`TcpListener`].
+/// Reuses a single `BufReader<TcpStream>` per connection so pipelined Keep-Alive
+/// bytes are never lost.
+pub fn serve_http_on_listener<F: McpPageFetcher>(
+    listener: &TcpListener,
+    engine: &mut McpEngine<'_, F>,
+    max_requests: Option<usize>,
+) -> io::Result<()> {
+    let mut handled_total = 0usize;
+    for incoming in listener.incoming() {
+        let stream = match incoming {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+        let _ = stream.set_nodelay(true);
+
+        let mut writer = stream.try_clone()?;
+        let mut reader = BufReader::new(stream);
+
+        for _ in 0..MAX_KEEPALIVE_REQUESTS_PER_CONN {
+            let keep_open = handle_single_http_request(&mut reader, &mut writer, engine)?;
+            if let Some(done) = keep_open {
+                handled_total += 1;
+                if let Some(limit) = max_requests
+                    && handled_total >= limit
+                {
+                    return Ok(());
+                }
+                if !done {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if let Some(limit) = max_requests
+            && handled_total >= limit
+        {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Returns `Ok(None)` on clean EOF before request line, `Ok(Some(keep_alive))` after handling 1 request.
+fn handle_single_http_request<F: McpPageFetcher>(
+    reader: &mut BufReader<TcpStream>,
+    writer: &mut TcpStream,
+    engine: &mut McpEngine<'_, F>,
+) -> io::Result<Option<bool>> {
+    let mut req_line = String::new();
+    let n = match reader.read_line(&mut req_line) {
+        Ok(n) => n,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    if n == 0 {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 3 {
+        write_http_response(writer, "400 Bad Request", None, b"bad request", false)?;
+        return Ok(Some(false));
+    }
+    let method = parts[0];
+    let path = parts[1];
+    let version = parts[2];
+
+    let mut content_len = 0usize;
+    let mut keep_alive = version == "HTTP/1.1";
+    let mut session_hdr: Option<String> = None;
+
+    for _ in 0..128 {
+        let mut hline = String::new();
+        let hn = reader.read_line(&mut hline)?;
+        if hn == 0 || hline.trim_end_matches(['\r', '\n']).is_empty() {
+            break;
+        }
+        if let Some((k, v)) = hline.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_len = val.parse().unwrap_or(0);
+            } else if key.eq_ignore_ascii_case("connection") {
+                if val.eq_ignore_ascii_case("close") {
+                    keep_alive = false;
+                } else if val.eq_ignore_ascii_case("keep-alive") {
+                    keep_alive = true;
+                }
+            } else if key.eq_ignore_ascii_case("mcp-session-id") && !val.is_empty() {
+                session_hdr = Some(val.to_owned());
+            }
+        }
+    }
+
+    if content_len > MAX_MCP_MESSAGE_BYTES {
+        write_http_response(
+            writer,
+            "413 Payload Too Large",
+            None,
+            b"payload exceeds 4 MiB",
+            false,
+        )?;
+        return Ok(Some(false));
+    }
+
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        reader.read_exact(&mut body)?;
+    }
+
+    if method == "GET" && path == "/healthz" {
+        let status_json = JsonValue::obj([
+            ("status", JsonValue::Str("ok".to_owned())),
+            ("packs", JsonValue::Uint(engine.packs.len() as u64)),
+        ])
+        .to_json_string();
+        write_http_response(writer, "200 OK", None, status_json.as_bytes(), keep_alive)?;
+        return Ok(Some(keep_alive));
+    }
+
+    if method == "POST" && (path == "/mcp" || path == "/") {
+        let session_id = session_hdr.unwrap_or_else(|| engine.mint_http_session_id());
+        let Ok(payload_str) = String::from_utf8(body) else {
+            let err = jsonrpc_err(
+                &JsonRpcId::Null,
+                JSONRPC_INTERNAL_ERROR,
+                "invalid UTF-8 body",
+                None,
+            )
+            .to_json_string();
+            write_http_response(
+                writer,
+                "400 Bad Request",
+                Some(&session_id),
+                err.as_bytes(),
+                keep_alive,
+            )?;
+            return Ok(Some(keep_alive));
+        };
+
+        match engine.handle_raw_json(&session_id, &payload_str) {
+            Some(resp_val) => {
+                let encoded = resp_val.to_json_string();
+                write_http_response(
+                    writer,
+                    "200 OK",
+                    Some(&session_id),
+                    encoded.as_bytes(),
+                    keep_alive,
+                )?;
+            }
+            None => {
+                write_http_response(writer, "202 Accepted", Some(&session_id), b"", keep_alive)?;
+            }
+        }
+        return Ok(Some(keep_alive));
+    }
+
+    write_http_response(writer, "404 Not Found", None, b"not found", keep_alive)?;
+    Ok(Some(keep_alive))
+}
+
+fn write_http_response(
+    writer: &mut TcpStream,
+    status: &str,
+    session_id: Option<&str>,
+    body: &[u8],
+    keep_alive: bool,
+) -> io::Result<()> {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let sess_line = match session_id {
+        Some(sid) => format!("Mcp-Session-Id: {sid}\r\n"),
+        None => String::new(),
+    };
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n{sess_line}\r\n",
+        body.len()
+    );
+    writer.write_all(head.as_bytes())?;
+    if !body.is_empty() {
+        writer.write_all(body)?;
+    }
+    writer.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seark_core::rabitq::{encode_rabitq_doc, encode_sq4_doc};
+    use seark_core::section_codec::{
+        DocMetaInput, build_body_section, build_ident_section, build_metadata_section,
+        build_sparse_section, encode_text_dense_f32, tokenize_sparse_terms,
+    };
+    use seark_core::srk_format::{DenseQuant, SrkFlags, SrkView};
+    use seark_core::srk_writer::{
+        SrkBuilder, SrkPackMeta, SrkSectionInput, encode_tombstone_bitset,
+    };
+    use seark_core::tombstone::{TombstoneFileBuilder, TombstoneFileView};
+    use std::thread;
+
+    struct MockLiveFetcher;
+    impl McpPageFetcher for MockLiveFetcher {
+        fn fetch_session_url(
+            &mut self,
+            approved: &SessionApprovedUrl,
+            anchor: Option<&str>,
+            _max_chars: usize,
+        ) -> Result<ExternalFetchedPage, String> {
+            Ok(ExternalFetchedPage {
+                final_url: approved.as_str().to_owned(),
+                title: "Live Fetched Page".to_owned(),
+                content_type: "text/html".to_owned(),
+                extracted_text: format!("live content anchor={:?}", anchor),
+                trust_level: "untrusted_external",
+            })
+        }
+    }
+
+    fn build_test_srk_bytes(with_body: bool) -> (Vec<u8>, Vec<u8>) {
+        let dim = 64usize;
+        let docs = [
+            (
+                "https://doc.rust-lang.org/std/vec/struct.Vec.html",
+                "method.push",
+                "std::vec::Vec::push",
+                "pub fn push(&mut self, value: T) appends to Vec",
+            ),
+            (
+                "https://doc.rust-lang.org/std/deleted.html",
+                "",
+                "std::deleted_fn",
+                "secret deleted body",
+            ),
+        ];
+        let n = docs.len() as u32;
+        let mut coarse = Vec::new();
+        let mut fine = Vec::new();
+        let mut sparse = Vec::new();
+        let mut idents = Vec::new();
+        let mut metas = Vec::new();
+        let mut bodies = Vec::new();
+        for &(url, anchor, title, body) in &docs {
+            let txt = format!("{title} {body}");
+            let emb = encode_text_dense_f32(&txt, dim);
+            coarse.extend_from_slice(&encode_rabitq_doc(&emb));
+            fine.extend_from_slice(&encode_sq4_doc(&emb));
+            sparse.push(tokenize_sparse_terms(&txt));
+            idents.push(txt);
+            metas.push(DocMetaInput {
+                url: url.to_owned(),
+                anchor: anchor.to_owned(),
+                title: title.to_owned(),
+                breadcrumb: "std::vec".to_owned(),
+                doc_type: "method".to_owned(),
+                updated_epoch_days: 20_500,
+                scope_tag: "rust-std".to_owned(),
+            });
+            bodies.push(body);
+        }
+        let id_refs: Vec<&str> = idents.iter().map(String::as_str).collect();
+        let (id_cnt, id_payload) = build_ident_section(&id_refs);
+
+        let mut bits = SrkFlags::UNIT_NORM_DENSE | SrkFlags::HAS_FINE_DENSE;
+        if with_body {
+            bits |= SrkFlags::HAS_BODY_CHUNKS;
+        }
+        let mut sections = vec![
+            SrkSectionInput {
+                kind: SectionKind::TombstoneBitset,
+                flags: 0,
+                elem_count: u64::from(n),
+                payload: encode_tombstone_bitset(n, &[]).unwrap(),
+            },
+            SrkSectionInput {
+                kind: SectionKind::DenseCoarse,
+                flags: 0,
+                elem_count: u64::from(n),
+                payload: coarse,
+            },
+            SrkSectionInput {
+                kind: SectionKind::DenseFine,
+                flags: 0,
+                elem_count: u64::from(n),
+                payload: fine,
+            },
+            SrkSectionInput {
+                kind: SectionKind::SparseInverted,
+                flags: 0,
+                elem_count: u64::from(n),
+                payload: build_sparse_section(&sparse),
+            },
+            SrkSectionInput {
+                kind: SectionKind::IdentifierInverted,
+                flags: 0,
+                elem_count: id_cnt,
+                payload: id_payload,
+            },
+            SrkSectionInput {
+                kind: SectionKind::CompactMetadata,
+                flags: 0,
+                elem_count: u64::from(n),
+                payload: build_metadata_section(&metas),
+            },
+        ];
+        if with_body {
+            sections.push(SrkSectionInput {
+                kind: SectionKind::BodyChunks,
+                flags: 0,
+                elem_count: u64::from(n),
+                payload: build_body_section(&bodies),
+            });
+        }
+        let srk = SrkBuilder::build_pack(
+            &SrkPackMeta {
+                flags: SrkFlags::from_bits(bits).unwrap(),
+                num_docs: n,
+                dense_dim: dim as u16,
+                dense_quant: DenseQuant::RaBitQ,
+                model_id_hash: xxh3_64(b"m"),
+                generation_id: 0,
+                pack_id_hash: xxh3_64(b"rust-std"),
+            },
+            sections,
+        )
+        .unwrap();
+
+        let mut tb = TombstoneFileBuilder::new(xxh3_64(b"rust-std"), 1);
+        tb.add_generation(0, 2, &[1]).unwrap(); // Tombstone doc 1!
+        (srk, tb.build().unwrap())
+    }
+
+    #[test]
+    fn stdio_mcp_p2_and_p6_enforcement_and_content_length_framing() {
+        let (srk_bytes, tb_bytes) = build_test_srk_bytes(true);
+        let view = SrkView::parse(&srk_bytes).unwrap();
+        let tb_view = TombstoneFileView::parse(&tb_bytes).unwrap();
+        let mount = PackMount::new(view, Vec::new(), Some(tb_view)).unwrap();
+        let desc = [MountedPackDescriptor {
+            label: "rust-std".to_owned(),
+            active_rev: Some("rev-001".to_owned()),
+            report: BundleVerifyReport {
+                pack_id_hash: xxh3_64(b"rust-std"),
+                model_id_hash: xxh3_64(b"m"),
+                base_docs: 2,
+                delta_count: 0,
+                delta_docs: 0,
+                deleted_docs: 1,
+                live_docs: 1,
+                compaction_needed: true,
+                elapsed_micros: 12,
+            },
+            mount,
+        }];
+
+        let mut engine = McpEngine::new(
+            &desc,
+            SearchKernels::default(),
+            McpServerConfig::default(),
+            MockLiveFetcher,
+        );
+
+        let input = "\
+{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n\
+{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n\
+{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_read_page\",\"arguments\":{\"url\":\"https://doc.rust-lang.org/std/vec/struct.Vec.html#method.push\"}}}\n\
+{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_read_chunk\",\"arguments\":{\"gen_id\":0,\"local_doc_id\":1}}}\n\
+{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_search\",\"arguments\":{\"query\":\"std::vec::Vec::push\"}}}\n\
+{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_read_page\",\"arguments\":{\"url\":\"https://doc.rust-lang.org/std/vec/struct.Vec.html#method.push\"}}}\n";
+
+        let mut output = Vec::new();
+        serve_stdio(BufReader::new(input.as_bytes()), &mut output, &mut engine).unwrap();
+        let out_str = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        // Notification produced no line -> exactly 5 response lines!
+        assert_eq!(lines.len(), 5);
+
+        // id=2: seark_read_page BEFORE search MUST fail P6!
+        let r2 = parse_json(lines[1]).unwrap();
+        assert_eq!(
+            r2.get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        // id=3: seark_read_chunk on tombstoned doc 1 MUST fail P2!
+        let r3 = parse_json(lines[2]).unwrap();
+        assert_eq!(
+            r3.get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        // id=4: seark_search succeeds and registers Vec.html in session allowlist.
+        let r4 = parse_json(lines[3]).unwrap();
+        assert_eq!(
+            r4.get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+
+        // id=5: seark_read_page AFTER search now succeeds offline from local .srk!
+        let r5 = parse_json(lines[4]).unwrap();
+        assert_eq!(
+            r5.get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        let text5 = r5
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        assert!(text5.contains("local_srk_pack"));
+        assert!(text5.contains("pub fn push(&mut self, value: T)"));
+
+        // Also verify Content-Length LSP framing!
+        let body_ping = "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}";
+        let framed = format!("Content-Length: {}\r\n\r\n{}", body_ping.len(), body_ping);
+        let mut framed_out = Vec::new();
+        serve_stdio(
+            BufReader::new(framed.as_bytes()),
+            &mut framed_out,
+            &mut engine,
+        )
+        .unwrap();
+        let framed_str = String::from_utf8(framed_out).unwrap();
+        assert!(framed_str.starts_with("Content-Length: "));
+    }
+
+    #[test]
+    fn http_keepalive_multi_session_p6_isolation() {
+        let (srk_bytes, tb_bytes) = build_test_srk_bytes(false); // embed_url_only -> hits MockLiveFetcher!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = thread::spawn(move || {
+            let view = SrkView::parse(&srk_bytes).unwrap();
+            let tb_view = TombstoneFileView::parse(&tb_bytes).unwrap();
+            let mount = PackMount::new(view, Vec::new(), Some(tb_view)).unwrap();
+            let desc = [MountedPackDescriptor {
+                label: "rust-std".to_owned(),
+                active_rev: None,
+                report: BundleVerifyReport {
+                    pack_id_hash: xxh3_64(b"rust-std"),
+                    model_id_hash: xxh3_64(b"m"),
+                    base_docs: 2,
+                    delta_count: 0,
+                    delta_docs: 0,
+                    deleted_docs: 1,
+                    live_docs: 1,
+                    compaction_needed: false,
+                    elapsed_micros: 10,
+                },
+                mount,
+            }];
+            let mut engine = McpEngine::new(
+                &desc,
+                SearchKernels::default(),
+                McpServerConfig::default(),
+                MockLiveFetcher,
+            );
+            serve_http_on_listener(&listener, &mut engine, Some(3)).unwrap();
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+
+        // Request 1 (Session A): search -> registers Vec.html in Session A only.
+        let b1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"query\":\"std::vec::Vec::push\"}}}";
+        write!(
+            client,
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: sess-A\r\nContent-Length: {}\r\n\r\n{}",
+            b1.len(),
+            b1
+        )
+        .unwrap();
+        let resp1 = seark_io::fetcher::read_raw_http_response(&mut reader, 65_536).unwrap();
+        assert_eq!(resp1.status, 200);
+
+        // Request 2 on SAME Keep-Alive socket (Session B!): read_page MUST fail P6!
+        let b2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"read_page\",\"arguments\":{\"url\":\"https://doc.rust-lang.org/std/vec/struct.Vec.html\"}}}";
+        write!(
+            client,
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: sess-B\r\nContent-Length: {}\r\n\r\n{}",
+            b2.len(),
+            b2
+        )
+        .unwrap();
+        let resp2 = seark_io::fetcher::read_raw_http_response(&mut reader, 65_536).unwrap();
+        let j2 = parse_json(&String::from_utf8(resp2.body).unwrap()).unwrap();
+        assert_eq!(
+            j2.get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        // Request 3 on SAME Keep-Alive socket (Session A): read_page SUCCEEDS via MockLiveFetcher!
+        write!(
+            client,
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: sess-A\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            b2.len(),
+            b2
+        )
+        .unwrap();
+        let resp3 = seark_io::fetcher::read_raw_http_response(&mut reader, 65_536).unwrap();
+        let s3 = String::from_utf8(resp3.body).unwrap();
+        assert!(s3.contains("untrusted_external"));
+        assert!(s3.contains("\"isError\":false"));
+
+        handle.join().unwrap();
+    }
+}
