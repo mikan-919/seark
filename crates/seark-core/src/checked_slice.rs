@@ -69,9 +69,13 @@ impl<'a> CheckedSlice<'a> {
     pub fn read_array<const N: usize>(&self, offset: u64) -> Result<[u8; N], SliceBoundsError> {
         let len = N as u64;
         let sub = self.subslice(offset, len)?;
-        let mut out = [0u8; N];
-        out.copy_from_slice(sub.as_bytes());
-        Ok(out)
+        sub.as_bytes()
+            .try_into()
+            .map_err(|_| SliceBoundsError::OutOfBounds {
+                offset,
+                len,
+                total: self.0.len(),
+            })
     }
 
     pub fn read_u8(&self, offset: u64) -> Result<u8, SliceBoundsError> {

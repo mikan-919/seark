@@ -620,17 +620,28 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(3)]
     fn prove_p1_parse_structural_never_panics_and_bounds_hold() {
-        let mut buf = [0u8; 160];
-        // Concrete magic/version + fully symbolic header & 2-entry directory fields.
-        buf[0x00..0x08].copy_from_slice(&SRK_MAGIC);
-        buf[0x08..0x0A].copy_from_slice(&SRK_VERSION.to_le_bytes());
-        buf[0x0A..0x20].copy_from_slice(&kani::any::<[u8; 22]>());
-        buf[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
-        let hdr_file_len: u64 = if kani::any() { 160 } else { kani::any() };
-        buf[0x28..0x30].copy_from_slice(&hdr_file_len.to_le_bytes());
-        buf[0x30..0x40].copy_from_slice(&kani::any::<[u8; 16]>());
-        buf[0x40..0x80].copy_from_slice(&kani::any::<[u8; 64]>());
-        // Bound `section_count <= 2` so `take(count_usize)` unrolls at most twice (`#[kani::unwind(3)]`).
+        let mut buf: [u8; 160] = kani::any();
+        // Stamp concrete magic/version + fixed directory offset 64 without loops or `copy_from_slice`
+        // so CBMC requires zero loop unrolling on initialization and `#[kani::unwind(3)]` bounds
+        // `take(count_usize)` strictly to `section_count <= 2`.
+        buf[0] = b'S';
+        buf[1] = b'R';
+        buf[2] = b'K';
+        buf[3] = b'I';
+        buf[4] = b'D';
+        buf[5] = b'X';
+        buf[6] = 0;
+        buf[7] = 0;
+        buf[8] = 1;
+        buf[9] = 0;
+        buf[0x20] = 64;
+        buf[0x21] = 0;
+        buf[0x22] = 0;
+        buf[0x23] = 0;
+        buf[0x24] = 0;
+        buf[0x25] = 0;
+        buf[0x26] = 0;
+        buf[0x27] = 0;
         kani::assume(u16::from_le_bytes([buf[0x1C], buf[0x1D]]) <= 2);
 
         if let Ok(view) = SrkView::parse_structural(&buf) {
@@ -658,16 +669,19 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(3)]
     fn prove_p1_invalid_dir_offset_and_short_files_rejected() {
-        // 1) Prove invalid `section_dir_off` (< 64, unaligned, or out-of-bounds) is always rejected.
-        //    Setting `section_count = 1` keeps the directory loop dead or single-step (`unwind(2)`).
         let mut bad_buf = [0u8; 160];
-        bad_buf[0x00..0x08].copy_from_slice(&SRK_MAGIC);
-        bad_buf[0x08..0x0A].copy_from_slice(&SRK_VERSION.to_le_bytes());
-        bad_buf[0x0A..0x0C].copy_from_slice(&SrkFlags::UNIT_NORM_DENSE.to_le_bytes());
-        bad_buf[0x0C..0x10].copy_from_slice(&1u32.to_le_bytes());
-        bad_buf[0x10..0x12].copy_from_slice(&64u16.to_le_bytes());
-        bad_buf[0x1C..0x1E].copy_from_slice(&1u16.to_le_bytes());
-        bad_buf[0x28..0x30].copy_from_slice(&160u64.to_le_bytes());
+        bad_buf[0] = b'S';
+        bad_buf[1] = b'R';
+        bad_buf[2] = b'K';
+        bad_buf[3] = b'I';
+        bad_buf[4] = b'D';
+        bad_buf[5] = b'X';
+        bad_buf[8] = 1;
+        bad_buf[0x0A] = SrkFlags::UNIT_NORM_DENSE as u8;
+        bad_buf[0x0C] = 1;
+        bad_buf[0x10] = 64;
+        bad_buf[0x1C] = 1;
+        bad_buf[0x28] = 160;
 
         let bad_dir_off: u64 = kani::any();
         kani::assume(
@@ -675,11 +689,17 @@ mod kani_proofs {
                 || !bad_dir_off.is_multiple_of(SRK_ALIGN)
                 || bad_dir_off > 160 - SRK_FOOTER_LEN - SRK_SECTION_ENTRY_LEN,
         );
-        bad_buf[0x20..0x28].copy_from_slice(&bad_dir_off.to_le_bytes());
+        let dbytes = bad_dir_off.to_le_bytes();
+        bad_buf[0x20] = dbytes[0];
+        bad_buf[0x21] = dbytes[1];
+        bad_buf[0x22] = dbytes[2];
+        bad_buf[0x23] = dbytes[3];
+        bad_buf[0x24] = dbytes[4];
+        bad_buf[0x25] = dbytes[5];
+        bad_buf[0x26] = dbytes[6];
+        bad_buf[0x27] = dbytes[7];
         assert!(SrkView::parse_structural(&bad_buf).is_err());
 
-        // 2) Prove any buffer shorter than `SRK_MIN_FILE_LEN` (96 B) is rejected immediately
-        //    at line 224 before reading any bytes.
         let tiny_buf = [0u8; 95];
         let tiny_len: usize = kani::any();
         kani::assume(tiny_len < SRK_MIN_FILE_LEN as usize);
