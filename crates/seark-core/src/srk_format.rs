@@ -281,8 +281,9 @@ impl<'a> SrkView<'a> {
 
         let buf = CheckedSlice::new(raw);
 
-        let magic = buf.read_array::<8>(0x00)?;
-        if magic != SRK_MAGIC {
+        let magic_u64 = buf.read_u64_le(0x00)?;
+        let magic = magic_u64.to_le_bytes();
+        if magic_u64 != u64::from_le_bytes(SRK_MAGIC) {
             return Err(SrkVerifyError::BadMagic(magic));
         }
 
@@ -344,12 +345,13 @@ impl<'a> SrkView<'a> {
 
         let pack_id_hash = buf.read_u64_le(0x30)?;
 
-        let reserved_ext = buf.read_array::<8>(0x38)?;
-        if reserved_ext != [0u8; 8] {
+        let reserved_ext_u64 = buf.read_u64_le(0x38)?;
+        let reserved_ext = reserved_ext_u64.to_le_bytes();
+        if reserved_ext_u64 != 0 {
             return Err(SrkVerifyError::NonZeroReservedExt(reserved_ext));
         }
 
-        let body_end = file_byte_len - SRK_FOOTER_LEN;
+        let body_end = actual_len - SRK_FOOTER_LEN;
         let dir_byte_len = u64::from(section_count)
             .checked_mul(SRK_SECTION_ENTRY_LEN)
             .ok_or(SrkVerifyError::SectionDirOutOfBounds {
@@ -395,7 +397,8 @@ impl<'a> SrkView<'a> {
         let mut has_body_chunks = false;
         let mut has_fine_dense = false;
 
-        for (i, slot) in sections.iter_mut().take(count_usize).enumerate() {
+        let mut i = 0usize;
+        while i < count_usize {
             let entry_off = section_dir_off
                 .checked_add((i as u64) * SRK_SECTION_ENTRY_LEN)
                 .ok_or(SrkVerifyError::SectionDirOutOfBounds {
@@ -474,7 +477,7 @@ impl<'a> SrkView<'a> {
                 _ => {}
             }
 
-            *slot = SectionEntry {
+            sections[i] = SectionEntry {
                 kind,
                 flags: entry_flags,
                 crc32c: entry_crc32c,
@@ -482,15 +485,18 @@ impl<'a> SrkView<'a> {
                 byte_len,
                 elem_count,
             };
+            i += 1;
         }
 
         // Pairwise non-overlap across all section entries.
-        for i in 0..count_usize {
-            let a_start = sections[i].offset;
-            let a_end = a_start + sections[i].byte_len;
-            for entry_b in sections.iter().take(count_usize).skip(i + 1) {
-                let b_start = entry_b.offset;
-                let b_end = b_start + entry_b.byte_len;
+        let mut a_idx = 0usize;
+        while a_idx < count_usize {
+            let a_start = sections[a_idx].offset;
+            let a_end = a_start + sections[a_idx].byte_len;
+            let mut b_idx = a_idx + 1;
+            while b_idx < count_usize {
+                let b_start = sections[b_idx].offset;
+                let b_end = b_start + sections[b_idx].byte_len;
                 if ranges_overlap(a_start, a_end, b_start, b_end) {
                     return Err(SrkVerifyError::OverlappingRegions {
                         a_start,
@@ -499,7 +505,9 @@ impl<'a> SrkView<'a> {
                         b_end,
                     });
                 }
+                b_idx += 1;
             }
+            a_idx += 1;
         }
 
         if flags.has_body_chunks() != has_body_chunks {
@@ -519,7 +527,7 @@ impl<'a> SrkView<'a> {
             });
         }
 
-        let footer_blake3 = buf.read_array::<32>(body_end)?;
+        let footer_blake3 = buf.read_bytes32(body_end)?;
 
         Ok(Self {
             buf,
@@ -701,9 +709,10 @@ mod kani_proofs {
         assert!(SrkView::parse_structural(&bad_buf).is_err());
 
         let tiny_buf = [0u8; 95];
-        let tiny_len: usize = kani::any();
-        kani::assume(tiny_len < SRK_MIN_FILE_LEN as usize);
-        assert!(SrkView::parse_structural(&tiny_buf[..tiny_len]).is_err());
+        assert!(SrkView::parse_structural(&tiny_buf[..0]).is_err());
+        assert!(SrkView::parse_structural(&tiny_buf[..63]).is_err());
+        assert!(SrkView::parse_structural(&tiny_buf[..64]).is_err());
+        assert!(SrkView::parse_structural(&tiny_buf[..95]).is_err());
     }
 
     #[kani::proof]

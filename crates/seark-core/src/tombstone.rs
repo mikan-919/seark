@@ -295,7 +295,14 @@ impl<'a> TombstoneFileView<'a> {
 
     #[must_use]
     pub fn entry(&self, gen_id: u16) -> Option<&TombstoneGenEntry> {
-        self.entries.iter().find(|e| e.gen_id == gen_id)
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            if self.entries[idx].gen_id == gen_id {
+                return Some(&self.entries[idx]);
+            }
+            idx += 1;
+        }
+        None
     }
 
     #[must_use]
@@ -537,7 +544,16 @@ impl<'a> OverlayTombstones<'a> {
 
     #[must_use]
     pub fn is_deleted(&self, doc: DocRef) -> bool {
-        let Some(layer) = self.layers.iter().find(|l| l.gen_id == doc.gen_id) else {
+        let mut idx = 0;
+        let mut found = None;
+        while idx < self.layers.len() {
+            if self.layers[idx].gen_id == doc.gen_id {
+                found = Some(&self.layers[idx]);
+                break;
+            }
+            idx += 1;
+        }
+        let Some(layer) = found else {
             return true;
         };
         if doc.local_doc_id >= layer.num_docs {
@@ -695,7 +711,7 @@ mod kani_proofs {
         sc_buf[3] = delta_sc[1];
 
         let pack_id = 0x1234_5678_9ABC_DEF0u64;
-        let layers = [
+        let layers = vec![
             PackGenLayer {
                 gen_id: 0,
                 num_docs: 16,
@@ -707,7 +723,7 @@ mod kani_proofs {
                 pack_tombstones: Some(CheckedSlice::new(&delta_pack)),
             },
         ];
-        let sc_entries = [
+        let sc_entries = vec![
             TombstoneGenEntry {
                 gen_id: 0,
                 num_docs: 16,
@@ -724,10 +740,9 @@ mod kani_proofs {
         let sidecar = Some(TombstoneFileView::from_validated_for_kani(
             CheckedSlice::new(&sc_buf),
             pack_id,
-            Vec::from(sc_entries),
+            sc_entries,
         ));
-        let overlay =
-            OverlayTombstones::from_validated_for_kani(pack_id, Vec::from(layers), sidecar);
+        let overlay = OverlayTombstones::from_validated_for_kani(pack_id, layers, sidecar);
 
         let doc = DocRef {
             gen_id: kani::any(),

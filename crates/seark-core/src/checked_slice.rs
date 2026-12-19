@@ -46,19 +46,24 @@ impl<'a> CheckedSlice<'a> {
         self.0
     }
 
-    pub fn subslice(&self, offset: u64, len: u64) -> Result<CheckedSlice<'a>, SliceBoundsError> {
+    #[inline]
+    fn check_range(&self, offset: u64, len: u64) -> Result<usize, SliceBoundsError> {
         let end = offset
             .checked_add(len)
             .ok_or(SliceBoundsError::Overflow { offset, len })?;
         let total = self.0.len();
-        let total_u64 = total as u64;
-        if end > total_u64 {
+        if end > total as u64 {
             return Err(SliceBoundsError::OutOfBounds { offset, len, total });
         }
-        let start_usize =
-            usize::try_from(offset).map_err(|_| SliceBoundsError::Overflow { offset, len })?;
-        let end_usize =
-            usize::try_from(end).map_err(|_| SliceBoundsError::Overflow { offset, len })?;
+        usize::try_from(offset).map_err(|_| SliceBoundsError::Overflow { offset, len })
+    }
+
+    pub fn subslice(&self, offset: u64, len: u64) -> Result<CheckedSlice<'a>, SliceBoundsError> {
+        let start_usize = self.check_range(offset, len)?;
+        let len_usize =
+            usize::try_from(len).map_err(|_| SliceBoundsError::Overflow { offset, len })?;
+        let end_usize = start_usize + len_usize;
+        let total = self.0.len();
         let slice = self
             .0
             .get(start_usize..end_usize)
@@ -68,34 +73,87 @@ impl<'a> CheckedSlice<'a> {
 
     pub fn read_array<const N: usize>(&self, offset: u64) -> Result<[u8; N], SliceBoundsError> {
         let len = N as u64;
-        let sub = self.subslice(offset, len)?;
-        sub.as_bytes()
-            .try_into()
-            .map_err(|_| SliceBoundsError::OutOfBounds {
-                offset,
-                len,
-                total: self.0.len(),
-            })
+        let base = self.check_range(offset, len)?;
+        let mut out = [0u8; N];
+        let mut i = 0;
+        while i < N {
+            out[i] = self.0[base + i];
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    pub fn read_bytes32(&self, offset: u64) -> Result<[u8; 32], SliceBoundsError> {
+        let base = self.check_range(offset, 32)?;
+        let s = self.0;
+        Ok([
+            s[base],
+            s[base + 1],
+            s[base + 2],
+            s[base + 3],
+            s[base + 4],
+            s[base + 5],
+            s[base + 6],
+            s[base + 7],
+            s[base + 8],
+            s[base + 9],
+            s[base + 10],
+            s[base + 11],
+            s[base + 12],
+            s[base + 13],
+            s[base + 14],
+            s[base + 15],
+            s[base + 16],
+            s[base + 17],
+            s[base + 18],
+            s[base + 19],
+            s[base + 20],
+            s[base + 21],
+            s[base + 22],
+            s[base + 23],
+            s[base + 24],
+            s[base + 25],
+            s[base + 26],
+            s[base + 27],
+            s[base + 28],
+            s[base + 29],
+            s[base + 30],
+            s[base + 31],
+        ])
     }
 
     pub fn read_u8(&self, offset: u64) -> Result<u8, SliceBoundsError> {
-        let [b] = self.read_array::<1>(offset)?;
-        Ok(b)
+        let base = self.check_range(offset, 1)?;
+        Ok(self.0[base])
     }
 
     pub fn read_u16_le(&self, offset: u64) -> Result<u16, SliceBoundsError> {
-        let bytes = self.read_array::<2>(offset)?;
-        Ok(u16::from_le_bytes(bytes))
+        let base = self.check_range(offset, 2)?;
+        Ok(u16::from_le_bytes([self.0[base], self.0[base + 1]]))
     }
 
     pub fn read_u32_le(&self, offset: u64) -> Result<u32, SliceBoundsError> {
-        let bytes = self.read_array::<4>(offset)?;
-        Ok(u32::from_le_bytes(bytes))
+        let base = self.check_range(offset, 4)?;
+        Ok(u32::from_le_bytes([
+            self.0[base],
+            self.0[base + 1],
+            self.0[base + 2],
+            self.0[base + 3],
+        ]))
     }
 
     pub fn read_u64_le(&self, offset: u64) -> Result<u64, SliceBoundsError> {
-        let bytes = self.read_array::<8>(offset)?;
-        Ok(u64::from_le_bytes(bytes))
+        let base = self.check_range(offset, 8)?;
+        Ok(u64::from_le_bytes([
+            self.0[base],
+            self.0[base + 1],
+            self.0[base + 2],
+            self.0[base + 3],
+            self.0[base + 4],
+            self.0[base + 5],
+            self.0[base + 6],
+            self.0[base + 7],
+        ]))
     }
 }
 
