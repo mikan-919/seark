@@ -682,6 +682,7 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
+    #[kani::unwind(4)]
     fn prove_p2_deleted_doc_never_admitted() {
         let base_pack: [u8; 2] = kani::any();
         let delta_pack: [u8; 2] = kani::any();
