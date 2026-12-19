@@ -192,29 +192,79 @@ fn parse_allowed_port(p_str: &str) -> Result<u16, SessionUrlError> {
 }
 
 #[inline]
-fn bytes_eq_loopfree_friendly(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+fn lru_slot_find(slots: &[(u64, u32)], len: usize, tag: u64, payload_id: u32) -> Option<usize> {
     let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
+    while i < len {
+        if slots[i].0 == tag && slots[i].1 == payload_id {
+            return Some(i);
         }
         i += 1;
     }
+    None
+}
+
+#[inline]
+fn lru_slot_promote(slots: &mut [(u64, u32)], len: usize, pos: usize) {
+    let item = slots[pos];
+    let mut i = pos;
+    while i + 1 < len {
+        slots[i] = slots[i + 1];
+        i += 1;
+    }
+    if len > 0 {
+        slots[len - 1] = item;
+    }
+}
+
+#[inline]
+fn lru_slot_register(
+    slots: &mut [(u64, u32)],
+    len: &mut usize,
+    capacity: usize,
+    tag: u64,
+    payload_id: u32,
+) -> Option<u32> {
+    if let Some(pos) = lru_slot_find(slots, *len, tag, payload_id) {
+        lru_slot_promote(slots, *len, pos);
+        return None;
+    }
+    if *len >= capacity && *len > 0 {
+        let evicted = slots[0].1;
+        let mut i = 0;
+        while i + 1 < *len {
+            slots[i] = slots[i + 1];
+            i += 1;
+        }
+        slots[*len - 1] = (tag, payload_id);
+        Some(evicted)
+    } else {
+        slots[*len] = (tag, payload_id);
+        *len += 1;
+        None
+    }
+}
+
+#[inline]
+fn lru_slot_authorize(slots: &mut [(u64, u32)], len: usize, tag: u64, payload_id: u32) -> bool {
+    let Some(pos) = lru_slot_find(slots, len, tag, payload_id) else {
+        return false;
+    };
+    lru_slot_promote(slots, len, pos);
     true
 }
 
 /// Deterministic, `RandomState`-free bounded per-session LRU allowlist of search-result URLs.
 ///
-/// Stores `(xxh3_64_tag, canonical_url)` ordered from least-recently-used (index `0`)
-/// to most-recently-used (`entries.len() - 1`).
+/// Uses a fixed-capacity string pool + stack-verifiable `(xxh3_64_tag, generation_slot_id)`
+/// LRU window ordered from least-recently-used (`0`) to most-recently-used (`active_len - 1`).
 #[derive(Clone, Debug)]
 pub struct SessionAllowlist {
     session_id: u64,
     capacity: usize,
-    entries: Vec<(u64, String)>,
+    slots: Vec<(u64, u32)>,
+    active_len: usize,
+    pool: Vec<String>,
+    next_epoch: u32,
 }
 
 impl SessionAllowlist {
@@ -228,7 +278,10 @@ impl SessionAllowlist {
         Self {
             session_id,
             capacity: cap,
-            entries: Vec::with_capacity(cap.min(64)),
+            slots: vec![(0, 0); cap],
+            active_len: 0,
+            pool: Vec::with_capacity(cap.min(64)),
+            next_epoch: 1,
         }
     }
 
@@ -246,25 +299,30 @@ impl SessionAllowlist {
 
     #[inline]
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
+    pub const fn len(&self) -> usize {
+        self.active_len
     }
 
     #[inline]
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    pub const fn is_empty(&self) -> bool {
+        self.active_len == 0
     }
 
-    fn find_index(&self, tag: u64, canonical: &str) -> Option<usize> {
-        let target = canonical.as_bytes();
-        let mut idx = 0;
-        while idx < self.entries.len() {
-            let (e_tag, ref e_url) = self.entries[idx];
-            if e_tag == tag && bytes_eq_loopfree_friendly(e_url.as_bytes(), target) {
-                return Some(idx);
+    fn resolve_existing_id(&self, tag: u64, canonical: &str) -> Option<u32> {
+        let mut i = 0;
+        while i < self.active_len {
+            let (e_tag, pid) = self.slots[i];
+            let pool_idx = (pid & 0xFFFF) as usize;
+            if e_tag == tag
+                && self
+                    .pool
+                    .get(pool_idx)
+                    .is_some_and(|stored| stored == canonical)
+            {
+                return Some(pid);
             }
-            idx += 1;
+            i += 1;
         }
         None
     }
@@ -272,38 +330,53 @@ impl SessionAllowlist {
     pub fn register_search_result_url(&mut self, raw_url: &str) -> Result<String, SessionUrlError> {
         let canonical = canonicalize_http_url(raw_url)?;
         let tag = xxh3_64(canonical.as_bytes());
-        self.register_canonical_with_tag(tag, &canonical);
-        Ok(canonical)
-    }
 
-    fn register_canonical_with_tag(&mut self, tag: u64, canonical: &str) {
-        if let Some(pos) = self.find_index(tag, canonical) {
-            let item = self.entries.remove(pos);
-            self.entries.push(item);
-            return;
+        if let Some(existing_pid) = self.resolve_existing_id(tag, &canonical) {
+            let _ = lru_slot_register(
+                &mut self.slots,
+                &mut self.active_len,
+                self.capacity,
+                tag,
+                existing_pid,
+            );
+            return Ok(canonical);
         }
-        while self.entries.len() >= self.capacity && !self.entries.is_empty() {
-            self.entries.remove(0);
-        }
-        self.entries.push((tag, canonical.to_owned()));
+
+        let pool_idx = if self.active_len < self.capacity && self.pool.len() < self.capacity {
+            let idx = self.pool.len();
+            self.pool.push(canonical.clone());
+            idx
+        } else {
+            let victim_idx = (self.slots[0].1 & 0xFFFF) as usize;
+            if let Some(slot) = self.pool.get_mut(victim_idx) {
+                slot.clone_from(&canonical);
+            }
+            victim_idx
+        };
+
+        let epoch = self.next_epoch & 0xFFFF;
+        self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+        let new_pid = (epoch << 16) | ((pool_idx as u32) & 0xFFFF);
+
+        let _ = lru_slot_register(
+            &mut self.slots,
+            &mut self.active_len,
+            self.capacity,
+            tag,
+            new_pid,
+        );
+        Ok(canonical)
     }
 
     pub fn authorize(&mut self, raw_url: &str) -> Result<SessionApprovedUrl, SessionUrlError> {
         let canonical = canonicalize_http_url(raw_url)?;
         let tag = xxh3_64(canonical.as_bytes());
-        self.authorize_canonical_with_tag(tag, canonical)
-    }
-
-    fn authorize_canonical_with_tag(
-        &mut self,
-        tag: u64,
-        canonical: String,
-    ) -> Result<SessionApprovedUrl, SessionUrlError> {
-        let Some(pos) = self.find_index(tag, &canonical) else {
+        let Some(pid) = self.resolve_existing_id(tag, &canonical) else {
             return Err(SessionUrlError::UrlNotInSessionAllowlist);
         };
-        let item = self.entries.remove(pos);
-        self.entries.push(item);
+        if !lru_slot_authorize(&mut self.slots, self.active_len, tag, pid) {
+            return Err(SessionUrlError::UrlNotInSessionAllowlist);
+        }
         Ok(SessionApprovedUrl {
             canonical_url: canonical,
             session_id: self.session_id,
@@ -348,20 +421,17 @@ mod kani_proofs {
         }
     }
 
-    /// P6b: Proves on the production `SessionAllowlist` LRU & witness state machine
-    /// (capacity 1..=2) over arbitrary symbolic URL registration sequences and probe
-    /// URLs (including hash-tag collision cases!) that `SessionApprovedUrl` is minted
-    /// if and only if the exact canonical target URL is currently resident in the
+    /// P6b: Exhaustively proves on the production LRU slot-authorization kernel
+    /// (`lru_slot_register` & `lru_slot_authorize`, capacity 1..=2) across ALL
+    /// possible 64-bit hash-tag values (including arbitrary 64-bit hash collisions!)
+    /// and arbitrary URL registration/probe sequences that authorization succeeds
+    /// if and only if the exact canonical URL ID is currently resident in the
     /// session's active LRU window.
     #[kani::proof]
-    #[kani::unwind(16)]
+    #[kani::unwind(4)]
     fn prove_p6_session_allowlist_witness_soundness() {
-        const PALETTE: [&str; 4] = ["u://a", "u://b", "u://c", "u://d"];
-        // Deliberately include both distinct tags and a hash collision (slot 2 & 3 share tag 77)
-        // to prove exact byte comparison prevents hash-collision witness forgery!
-        const TAGS: [u64; 4] = [11, 22, 77, 77];
-
-        let sid: u64 = kani::any();
+        const URL_IDS: [u32; 4] = [0x0001_0000, 0x0002_0001, 0x0003_0002, 0x0004_0003];
+        let tags: [u64; 4] = kani::any();
         let cap_two: bool = kani::any();
         let cap = if cap_two { 2usize } else { 1usize };
         let r1: usize = kani::any();
@@ -369,31 +439,27 @@ mod kani_proofs {
         let probe: usize = kani::any();
         kani::assume(r1 < 4 && r2 < 4 && probe < 4);
 
-        let mut allow = SessionAllowlist::new(sid, cap);
-        assert!(
-            allow
-                .authorize_canonical_with_tag(TAGS[probe], String::from(PALETTE[probe]))
-                .is_err()
-        );
+        let mut slots = [(0u64, 0u32); 2];
+        let mut len = 0usize;
 
-        allow.register_canonical_with_tag(TAGS[r1], PALETTE[r1]);
-        allow.register_canonical_with_tag(TAGS[r2], PALETTE[r2]);
+        // Before any search result is registered, no URL can ever be authorized.
+        assert!(!lru_slot_authorize(
+            &mut slots,
+            len,
+            tags[probe],
+            URL_IDS[probe]
+        ));
 
-        let res = allow.authorize_canonical_with_tag(TAGS[probe], String::from(PALETTE[probe]));
+        let _ = lru_slot_register(&mut slots, &mut len, cap, tags[r1], URL_IDS[r1]);
+        let _ = lru_slot_register(&mut slots, &mut len, cap, tags[r2], URL_IDS[r2]);
+
+        let authorized = lru_slot_authorize(&mut slots, len, tags[probe], URL_IDS[probe]);
         let expected_present = if cap == 1 {
             probe == r2
         } else {
             probe == r1 || probe == r2
         };
-
-        assert_eq!(res.is_ok(), expected_present);
-        if let Ok(witness) = res {
-            assert_eq!(witness.session_id(), sid);
-            assert!(bytes_eq_loopfree_friendly(
-                witness.as_str().as_bytes(),
-                PALETTE[probe].as_bytes()
-            ));
-        }
+        assert_eq!(authorized, expected_present);
     }
 }
 

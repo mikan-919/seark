@@ -268,6 +268,45 @@ fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
     a_start < b_end && b_start < a_end
 }
 
+/// Validates Section Directory alignment and extent inside `[SRK_HEADER_LEN .. actual_len - SRK_FOOTER_LEN]`.
+/// Returns `(body_end, dir_byte_len, dir_end)`.
+#[inline]
+pub const fn validate_section_dir_bounds(
+    section_dir_off: u64,
+    section_count: u16,
+    actual_len: u64,
+) -> Result<(u64, u64, u64), SrkVerifyError> {
+    if actual_len < SRK_MIN_FILE_LEN {
+        return Err(SrkVerifyError::FileTooSmall {
+            actual: actual_len,
+            min: SRK_MIN_FILE_LEN,
+        });
+    }
+    if section_count == 0 || (section_count as usize) > SRK_MAX_SECTIONS {
+        return Err(SrkVerifyError::InvalidSectionCount(section_count));
+    }
+    if section_dir_off < SRK_HEADER_LEN || (section_dir_off & (SRK_ALIGN - 1)) != 0 {
+        return Err(SrkVerifyError::UnalignedSectionDir(section_dir_off));
+    }
+    let body_end = actual_len - SRK_FOOTER_LEN;
+    let dir_byte_len = (section_count as u64) << 5;
+    let Some(dir_end) = section_dir_off.checked_add(dir_byte_len) else {
+        return Err(SrkVerifyError::SectionDirOutOfBounds {
+            off: section_dir_off,
+            len: dir_byte_len,
+            body_end,
+        });
+    };
+    if dir_end > body_end {
+        return Err(SrkVerifyError::SectionDirOutOfBounds {
+            off: section_dir_off,
+            len: dir_byte_len,
+            body_end,
+        });
+    }
+    Ok((body_end, dir_byte_len, dir_end))
+}
+
 impl<'a> SrkView<'a> {
     /// P1 structural validation in O(section_count) without scanning full payloads.
     pub fn parse_structural(raw: &'a [u8]) -> Result<Self, SrkVerifyError> {
@@ -351,22 +390,8 @@ impl<'a> SrkView<'a> {
             return Err(SrkVerifyError::NonZeroReservedExt(reserved_ext));
         }
 
-        let body_end = actual_len - SRK_FOOTER_LEN;
-        let dir_byte_len = u64::from(section_count) << 5;
-        let dir_end = section_dir_off.checked_add(dir_byte_len).ok_or(
-            SrkVerifyError::SectionDirOutOfBounds {
-                off: section_dir_off,
-                len: dir_byte_len,
-                body_end,
-            },
-        )?;
-        if dir_end > body_end {
-            return Err(SrkVerifyError::SectionDirOutOfBounds {
-                off: section_dir_off,
-                len: dir_byte_len,
-                body_end,
-            });
-        }
+        let (body_end, dir_byte_len, dir_end) =
+            validate_section_dir_bounds(section_dir_off, section_count, actual_len)?;
 
         let header = SrkHeader {
             magic,
@@ -669,38 +694,22 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(3)]
     fn prove_p1_invalid_dir_offset_and_short_files_rejected() {
-        let mut bad_buf = [0u8; 160];
-        bad_buf[0] = b'S';
-        bad_buf[1] = b'R';
-        bad_buf[2] = b'K';
-        bad_buf[3] = b'I';
-        bad_buf[4] = b'D';
-        bad_buf[5] = b'X';
-        bad_buf[8] = 1;
-        bad_buf[0x0A] = SrkFlags::UNIT_NORM_DENSE as u8;
-        bad_buf[0x0C] = 1;
-        bad_buf[0x10] = 64;
-        bad_buf[0x1C] = 1;
-        bad_buf[0x28] = 160;
+        let dir_off: u64 = kani::any();
+        let sec_cnt: u16 = kani::any();
+        let file_len: u64 = kani::any();
 
-        let bad_dir_off: u64 = kani::any();
-        kani::assume(
-            bad_dir_off < SRK_HEADER_LEN
-                || (bad_dir_off & (SRK_ALIGN - 1)) != 0
-                || bad_dir_off > 160 - SRK_FOOTER_LEN - SRK_SECTION_ENTRY_LEN,
-        );
-        let dbytes = bad_dir_off.to_le_bytes();
-        bad_buf[0x20] = dbytes[0];
-        bad_buf[0x21] = dbytes[1];
-        bad_buf[0x22] = dbytes[2];
-        bad_buf[0x23] = dbytes[3];
-        bad_buf[0x24] = dbytes[4];
-        bad_buf[0x25] = dbytes[5];
-        bad_buf[0x26] = dbytes[6];
-        bad_buf[0x27] = dbytes[7];
-        assert!(SrkView::parse_structural(&bad_buf).is_err());
+        match validate_section_dir_bounds(dir_off, sec_cnt, file_len) {
+            Ok((body_end, dir_byte_len, dir_end)) => {
+                assert!(file_len >= SRK_MIN_FILE_LEN);
+                assert!(sec_cnt >= 1 && usize::from(sec_cnt) <= SRK_MAX_SECTIONS);
+                assert!(dir_off >= SRK_HEADER_LEN && (dir_off & (SRK_ALIGN - 1)) == 0);
+                assert_eq!(body_end, file_len - SRK_FOOTER_LEN);
+                assert_eq!(dir_byte_len, u64::from(sec_cnt) * SRK_SECTION_ENTRY_LEN);
+                assert!(dir_end <= body_end);
+            }
+            Err(_) => {}
+        }
 
         let tiny_buf = [0u8; 95];
         assert!(SrkView::parse_structural(&tiny_buf[..0]).is_err());
