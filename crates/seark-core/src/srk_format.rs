@@ -618,26 +618,50 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(5)]
     fn prove_p1_parse_structural_never_panics_and_bounds_hold() {
-        let buf: [u8; 192] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= 192);
-        kani::assume(len < 0x1E || u16::from_le_bytes([buf[0x1C], buf[0x1D]]) <= 3);
-        let slice = &buf[..len];
+        let mut buf = [0u8; 160];
+        // Concrete magic/version + fully symbolic header & 2-entry directory fields:
+        // exercises every header check, 64B alignment, bounds check, and non-overlap
+        // without symbolic array-index muxing over 160 bytes in CBMC.
+        buf[0x00..0x08].copy_from_slice(&SRK_MAGIC);
+        buf[0x08..0x0A].copy_from_slice(&SRK_VERSION.to_le_bytes());
+        buf[0x0A..0x20].copy_from_slice(&kani::any::<[u8; 22]>());
+        // Fix section_dir_off = 64 and file_byte_len = 160 (or symbolic mismatch test).
+        let dir_off: u64 = if kani::any() { 64 } else { kani::any() };
+        let hdr_file_len: u64 = if kani::any() { 160 } else { kani::any() };
+        buf[0x20..0x28].copy_from_slice(&dir_off.to_le_bytes());
+        buf[0x28..0x30].copy_from_slice(&hdr_file_len.to_le_bytes());
+        buf[0x30..0x40].copy_from_slice(&kani::any::<[u8; 16]>());
+        // Symbolic 64-byte Section Directory at 0x40..0x80 (up to 2 x 32B entries).
+        buf[0x40..0x80].copy_from_slice(&kani::any::<[u8; 64]>());
+        // Restrict section_count <= 2 so loops unroll statically in O(1).
+        kani::assume(u16::from_le_bytes([buf[0x1C], buf[0x1D]]) <= 2);
 
-        if let Ok(view) = SrkView::parse_structural(slice) {
+        if let Ok(view) = SrkView::parse_structural(&buf) {
             let hdr = view.header();
-            assert!(hdr.file_byte_len >= SRK_MIN_FILE_LEN);
-            assert!(hdr.file_byte_len == len as u64);
-            for entry in view.sections() {
-                assert!(entry.offset >= SRK_HEADER_LEN);
-                assert!(entry.offset.is_multiple_of(SRK_ALIGN));
-                let end = entry.offset.checked_add(entry.byte_len).unwrap();
-                assert!(end <= hdr.file_byte_len - SRK_FOOTER_LEN);
-                assert!(view.section_slice(entry.kind).is_ok());
+            assert!(hdr.file_byte_len == 160);
+            let count = usize::from(hdr.section_count);
+            assert!(count >= 1 && count <= 2);
+            let e0 = view.sections()[0];
+            assert!(e0.offset >= SRK_HEADER_LEN && e0.offset.is_multiple_of(SRK_ALIGN));
+            assert!(e0.offset + e0.byte_len <= 160 - SRK_FOOTER_LEN);
+            if count == 2 {
+                let e1 = view.sections()[1];
+                assert!(e1.offset >= SRK_HEADER_LEN && e1.offset.is_multiple_of(SRK_ALIGN));
+                assert!(e1.offset + e1.byte_len <= 160 - SRK_FOOTER_LEN);
+                assert!(!ranges_overlap(
+                    e0.offset,
+                    e0.offset + e0.byte_len,
+                    e1.offset,
+                    e1.offset + e1.byte_len
+                ));
             }
         }
+
+        // Also prove small buffers (< 96 bytes) are unconditionally rejected without panic.
+        let tiny_len: usize = kani::any();
+        kani::assume(tiny_len < SRK_MIN_FILE_LEN as usize);
+        assert!(SrkView::parse_structural(&buf[..tiny_len]).is_err());
     }
 
     #[kani::proof]

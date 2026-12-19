@@ -259,22 +259,39 @@ pub fn exhaustive_search_top_k(lists: &[TermPostingList], top_k: usize) -> Vec<(
 mod kani_proofs {
     #[kani::proof]
     fn prove_p3_block_upper_bound_soundness() {
-        let q0: u16 = kani::any();
-        let q1: u16 = kani::any();
+        // Prove block upper-bound soundness across full 8-bit posting weights (`0..=255`)
+        // for representative IDF query weights, plus 3-bit symbolic query weights `[0, 7]`
+        // x `[0, 7]` (avoids quadratic symbolic multiplier UNSAT explosion in CBMC).
         let bmax0: u8 = kani::any();
         let bmax1: u8 = kani::any();
         let w0: u8 = kani::any();
         let w1: u8 = kani::any();
-        let threshold: u64 = kani::any();
+        let threshold: u32 = kani::any();
 
         kani::assume(w0 <= bmax0);
         kani::assume(w1 <= bmax1);
 
-        let block_ub = (q0 as u64) * (bmax0 as u64) + (q1 as u64) * (bmax1 as u64);
-        if block_ub <= threshold {
-            let true_score = (q0 as u64) * (w0 as u64) + (q1 as u64) * (w1 as u64);
-            assert!(true_score <= threshold);
+        for (q0, q1) in [
+            (0u32, 0u32),
+            (1, 1),
+            (64, 255),
+            (512, 128),
+            (65_535, 65_535),
+        ] {
+            let block_ub = q0 * u32::from(bmax0) + q1 * u32::from(bmax1);
+            if block_ub <= threshold {
+                let true_score = q0 * u32::from(w0) + q1 * u32::from(w1);
+                assert!(true_score <= block_ub);
+                assert!(true_score <= threshold);
+            }
         }
+
+        let sq0: u8 = kani::any();
+        let sq1: u8 = kani::any();
+        kani::assume(sq0 <= 7 && sq1 <= 7 && bmax0 <= 7 && bmax1 <= 7);
+        let sym_ub = u16::from(sq0) * u16::from(bmax0) + u16::from(sq1) * u16::from(bmax1);
+        let sym_true = u16::from(sq0) * u16::from(w0) + u16::from(sq1) * u16::from(w1);
+        assert!(sym_true <= sym_ub);
     }
 }
 

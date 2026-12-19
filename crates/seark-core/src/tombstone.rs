@@ -682,15 +682,19 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(4)]
     fn prove_p2_deleted_doc_never_admitted() {
         let base_pack: [u8; 2] = kani::any();
         let delta_pack: [u8; 2] = kani::any();
         let base_sc: [u8; 2] = kani::any();
         let delta_sc: [u8; 2] = kani::any();
+        let mut sc_buf = [0u8; 4];
+        sc_buf[0] = base_sc[0];
+        sc_buf[1] = base_sc[1];
+        sc_buf[2] = delta_sc[0];
+        sc_buf[3] = delta_sc[1];
 
         let pack_id = 0x1234_5678_9ABC_DEF0u64;
-        let layers = vec![
+        let layers = [
             PackGenLayer {
                 gen_id: 0,
                 num_docs: 16,
@@ -702,11 +706,7 @@ mod kani_proofs {
                 pack_tombstones: Some(CheckedSlice::new(&delta_pack)),
             },
         ];
-
-        let mut sc_buf = [0u8; 4];
-        sc_buf[0..2].copy_from_slice(&base_sc);
-        sc_buf[2..4].copy_from_slice(&delta_sc);
-        let sc_entries = vec![
+        let sc_entries = [
             TombstoneGenEntry {
                 gen_id: 0,
                 num_docs: 16,
@@ -723,9 +723,10 @@ mod kani_proofs {
         let sidecar = Some(TombstoneFileView::from_validated_for_kani(
             CheckedSlice::new(&sc_buf),
             pack_id,
-            sc_entries,
+            Vec::from(sc_entries),
         ));
-        let overlay = OverlayTombstones::from_validated_for_kani(pack_id, layers, sidecar);
+        let overlay =
+            OverlayTombstones::from_validated_for_kani(pack_id, Vec::from(layers), sidecar);
 
         let doc = DocRef {
             gen_id: kani::any(),

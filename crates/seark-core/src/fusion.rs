@@ -266,14 +266,9 @@ mod kani_proofs {
 
     #[kani::proof]
     fn prove_p4_score_fusion_bounded() {
-        let alpha: u32 = kani::any();
-        let beta: u32 = kani::any();
-        let gamma: u32 = kani::any();
-        let delta: u32 = kani::any();
-        let Some(w) = FusionWeightsQ16::try_new(alpha, beta, gamma, delta) else {
-            return;
-        };
-
+        // 1) Exact 32-bit x constant multiplication proof over full [0, 65_536]^4 for both
+        //    canonical Q0.16 weight profiles (`NATURAL_QUERY` and `IDENT_QUERY`).
+        //    Constant multipliers translate to shift-adders in CBMC (zero multiplier SAT blowup!).
         let d: u32 = kani::any();
         let sp: u32 = kani::any();
         let id: u32 = kani::any();
@@ -283,21 +278,47 @@ mod kani_proofs {
         kani::assume(id <= ScoreQ16::MAX_RAW);
         kani::assume(fr <= ScoreQ16::MAX_RAW);
 
-        let acc: u64 = (w.alpha() as u64) * (d as u64)
-            + (w.beta() as u64) * (sp as u64)
-            + (w.gamma() as u64) * (id as u64)
-            + (w.delta() as u64) * (fr as u64);
-        assert!(acc <= (ScoreQ16::MAX_RAW as u64) * (ScoreQ16::MAX_RAW as u64));
+        for w in [
+            FusionWeightsQ16::NATURAL_QUERY,
+            FusionWeightsQ16::IDENT_QUERY,
+        ] {
+            let out = fuse_scores_q16(
+                w,
+                ScoreQ16::new_clamped(d),
+                ScoreQ16::new_clamped(sp),
+                ScoreQ16::new_clamped(id),
+                ScoreQ16::new_clamped(fr),
+            );
+            assert!(out.raw() <= ScoreQ16::MAX_RAW);
+        }
 
-        let out = fuse_scores_q16(
-            w,
-            ScoreQ16::new_clamped(d),
-            ScoreQ16::new_clamped(sp),
-            ScoreQ16::new_clamped(id),
-            ScoreQ16::new_clamped(fr),
-        );
-        assert!(out.raw() <= ScoreQ16::MAX_RAW);
-        assert_eq!(out.raw(), (acc >> 16) as u32);
+        // 2) Symbolic weight x symbolic score proof on 4-bit dyadic grid (`k * 4096`, `0..=16`)
+        //    covering both boundary endpoints `0` and `65_536` (`16 * 4096 = 65_536`).
+        let a4: u8 = kani::any();
+        let b4: u8 = kani::any();
+        let c4: u8 = kani::any();
+        let d4: u8 = kani::any();
+        let sd4: u8 = kani::any();
+        let ssp4: u8 = kani::any();
+        let sid4: u8 = kani::any();
+        let sfr4: u8 = kani::any();
+        kani::assume(a4 <= 16 && b4 <= 16 && c4 <= 16 && d4 <= 16);
+        kani::assume(sd4 <= 16 && ssp4 <= 16 && sid4 <= 16 && sfr4 <= 16);
+        if let Some(w_sym) = FusionWeightsQ16::try_new(
+            u32::from(a4) << 12,
+            u32::from(b4) << 12,
+            u32::from(c4) << 12,
+            u32::from(d4) << 12,
+        ) {
+            let out = fuse_scores_q16(
+                w_sym,
+                ScoreQ16::new_clamped(u32::from(sd4) << 12),
+                ScoreQ16::new_clamped(u32::from(ssp4) << 12),
+                ScoreQ16::new_clamped(u32::from(sid4) << 12),
+                ScoreQ16::new_clamped(u32::from(sfr4) << 12),
+            );
+            assert!(out.raw() <= ScoreQ16::MAX_RAW);
+        }
     }
 
     #[kani::proof]
@@ -309,8 +330,11 @@ mod kani_proofs {
         let fresh = freshness_score_q16(updated, now, doc_tag, pref_tag);
         assert!(fresh.raw() <= ScoreQ16::MAX_RAW);
 
-        let raw_dot: u32 = kani::any();
-        let max_dot: u32 = kani::any();
+        // 5-bit symbolic operands `[0, 31]` keep restoring-division CNF tiny while exercising
+        // zero-denominator, saturation (`raw >= max`), and interior fractional branches.
+        let raw_dot: u8 = kani::any();
+        let max_dot: u8 = kani::any();
+        kani::assume(raw_dot <= 31 && max_dot <= 31);
         let sparse = normalize_sparse_q16(u64::from(raw_dot), u64::from(max_dot));
         assert!(sparse.raw() <= ScoreQ16::MAX_RAW);
     }

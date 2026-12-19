@@ -20,7 +20,7 @@ pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
         // SAFETY: NEON is architecturally guaranteed on AArch64 targets.
-        return unsafe { dot_i8_neon(a, b) };
+        unsafe { dot_i8_neon(a, b) }
     }
     #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
     dense_scalar::dot_i8_scalar(a, b)
@@ -45,7 +45,7 @@ pub fn asymmetric_dot_binary1b(q_i8: &[i8], d_bits: &[u8]) -> i32 {
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
         // SAFETY: NEON is architecturally guaranteed on AArch64 targets.
-        return unsafe { asymmetric_dot_binary1b_neon(q_i8, d_bits) };
+        unsafe { asymmetric_dot_binary1b_neon(q_i8, d_bits) }
     }
     #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
     dense_scalar::asymmetric_dot_binary1b(q_i8, d_bits)
@@ -64,7 +64,7 @@ pub fn hamming_popcnt_bytes(a: &[u8], b: &[u8]) -> u32 {
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
         // SAFETY: NEON is architecturally guaranteed on AArch64 targets.
-        return unsafe { hamming_popcnt_neon(a, b) };
+        unsafe { hamming_popcnt_neon(a, b) }
     }
     #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
     hamming_popcnt_scalar(a, b)
@@ -88,7 +88,7 @@ pub fn rabitq_lut_sum_u8(lut_tables: &[[u8; 16]], packed_bits: &[u8]) -> u32 {
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
         // SAFETY: NEON is architecturally guaranteed on AArch64 targets.
-        return unsafe { rabitq_lut_sum_u8_neon(lut_tables, packed_bits) };
+        unsafe { rabitq_lut_sum_u8_neon(lut_tables, packed_bits) }
     }
     #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
     rabitq::rabitq_lut_sum_u8_scalar(lut_tables, packed_bits)
@@ -112,7 +112,7 @@ pub fn sq4_nibble_dot_i8(q_i8: &[i8], packed_sq4: &[u8]) -> i32 {
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     {
         // SAFETY: NEON is architecturally guaranteed on AArch64 targets.
-        return unsafe { sq4_nibble_dot_i8_neon(q_i8, packed_sq4) };
+        unsafe { sq4_nibble_dot_i8_neon(q_i8, packed_sq4) }
     }
     #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
     rabitq::sq4_nibble_dot_i8_scalar(q_i8, packed_sq4)
