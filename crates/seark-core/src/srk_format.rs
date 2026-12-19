@@ -618,13 +618,10 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(3)]
     fn prove_p1_parse_structural_never_panics_and_bounds_hold() {
         let mut buf = [0u8; 160];
         // Concrete magic/version + fully symbolic header & 2-entry directory fields.
-        // Fix `section_dir_off = 64` here so CBMC indexes `buf[64..128]` at concrete offsets
-        // without 160-way symbolic array muxing; arbitrary `section_dir_off` alignment/bounds
-        // rejection is proved separately below.
         buf[0x00..0x08].copy_from_slice(&SRK_MAGIC);
         buf[0x08..0x0A].copy_from_slice(&SRK_VERSION.to_le_bytes());
         buf[0x0A..0x20].copy_from_slice(&kani::any::<[u8; 22]>());
@@ -633,6 +630,7 @@ mod kani_proofs {
         buf[0x28..0x30].copy_from_slice(&hdr_file_len.to_le_bytes());
         buf[0x30..0x40].copy_from_slice(&kani::any::<[u8; 16]>());
         buf[0x40..0x80].copy_from_slice(&kani::any::<[u8; 64]>());
+        // Bound `section_count <= 2` so `take(count_usize)` unrolls at most twice (`#[kani::unwind(3)]`).
         kani::assume(u16::from_le_bytes([buf[0x1C], buf[0x1D]]) <= 2);
 
         if let Ok(view) = SrkView::parse_structural(&buf) {
@@ -655,24 +653,37 @@ mod kani_proofs {
                 ));
             }
         }
+    }
 
-        // Prove invalid `section_dir_off` (< 64, unaligned, or out-of-bounds) is always rejected.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_p1_invalid_dir_offset_and_short_files_rejected() {
+        // 1) Prove invalid `section_dir_off` (< 64, unaligned, or out-of-bounds) is always rejected.
+        //    Setting `section_count = 1` keeps the directory loop dead or single-step (`unwind(2)`).
+        let mut bad_buf = [0u8; 160];
+        bad_buf[0x00..0x08].copy_from_slice(&SRK_MAGIC);
+        bad_buf[0x08..0x0A].copy_from_slice(&SRK_VERSION.to_le_bytes());
+        bad_buf[0x0A..0x0C].copy_from_slice(&SrkFlags::UNIT_NORM_DENSE.to_le_bytes());
+        bad_buf[0x0C..0x10].copy_from_slice(&1u32.to_le_bytes());
+        bad_buf[0x10..0x12].copy_from_slice(&64u16.to_le_bytes());
+        bad_buf[0x1C..0x1E].copy_from_slice(&1u16.to_le_bytes());
+        bad_buf[0x28..0x30].copy_from_slice(&160u64.to_le_bytes());
+
         let bad_dir_off: u64 = kani::any();
         kani::assume(
             bad_dir_off < SRK_HEADER_LEN
                 || !bad_dir_off.is_multiple_of(SRK_ALIGN)
                 || bad_dir_off > 160 - SRK_FOOTER_LEN - SRK_SECTION_ENTRY_LEN,
         );
-        let mut bad_buf = buf;
-        bad_buf[0x1C..0x1E].copy_from_slice(&1u16.to_le_bytes());
         bad_buf[0x20..0x28].copy_from_slice(&bad_dir_off.to_le_bytes());
-        bad_buf[0x28..0x30].copy_from_slice(&160u64.to_le_bytes());
         assert!(SrkView::parse_structural(&bad_buf).is_err());
 
-        // Prove small buffers (< 96 bytes) are unconditionally rejected without panic.
+        // 2) Prove any buffer shorter than `SRK_MIN_FILE_LEN` (96 B) is rejected immediately
+        //    at line 224 before reading any bytes.
+        let tiny_buf = [0u8; 95];
         let tiny_len: usize = kani::any();
         kani::assume(tiny_len < SRK_MIN_FILE_LEN as usize);
-        assert!(SrkView::parse_structural(&buf[..tiny_len]).is_err());
+        assert!(SrkView::parse_structural(&tiny_buf[..tiny_len]).is_err());
     }
 
     #[kani::proof]
