@@ -1,0 +1,17 @@
+[package]
+name = "seark-mmap"
+description = "Minimal cross-platform read-only CoW memory mapping leaf crate with safe 64B-aligned fallback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["os-mmap"]
+os-mmap = []
+
+[dependencies]

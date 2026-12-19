@@ -1,0 +1,21 @@
+[package]
+name = "seark-core"
+description = "Domain-neutral verified core for seark (.srk v1 format, tombstones, Q0.16 fusion, BMW, SSRF & MCP witnesses)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[[test]]
+name = "srk_bounds_prop"
+path = "../../tests/srk_bounds_prop.rs"
+
+[[test]]
+name = "tombstone_overlay"
+path = "../../tests/tombstone_overlay.rs"

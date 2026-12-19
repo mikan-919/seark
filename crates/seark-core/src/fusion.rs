@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Q0.16 fixed-point score fusion, freshness decay, L2 fallback predicate,
+//! Stage 3 zero-decompression URL deduplication, and Kani P4 proofs.
+
+use std::collections::HashMap;
+
+use crate::tombstone::LiveDocRef;
+
+/// Default maximum number of results kept per canonical URL (`doc_key_hash`).
+pub const DEFAULT_MAX_PER_URL: usize = 2;
+
+/// Q0.16 fixed-point score in `[0, 65_536]` representing `[0.0, 1.0]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScoreQ16(u32);
+
+impl ScoreQ16 {
+    pub const ZERO: Self = Self(0);
+    pub const MAX_RAW: u32 = 65_536;
+    pub const ONE: Self = Self(65_536);
+
+    #[inline]
+    pub const fn new_clamped(v: u32) -> Self {
+        if v > Self::MAX_RAW {
+            Self(Self::MAX_RAW)
+        } else {
+            Self(v)
+        }
+    }
+
+    #[inline]
+    pub const fn try_new(v: u32) -> Option<Self> {
+        if v <= Self::MAX_RAW {
+            Some(Self(v))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+/// Normalized Q0.16 fusion weights satisfying `alpha + beta + gamma + delta == 65_536`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FusionWeightsQ16 {
+    alpha: u32,
+    beta: u32,
+    gamma: u32,
+    delta: u32,
+}
+
+impl FusionWeightsQ16 {
+    /// Natural-language query weights: 0.55 dense, 0.40 sparse, 0.00 ident, 0.05 fresh.
+    pub const NATURAL_QUERY: Self = Self {
+        alpha: 36_045,
+        beta: 26_214,
+        gamma: 0,
+        delta: 3_277,
+    };
+
+    /// Identifier-bearing query weights: 0.30 dense, 0.25 sparse, 0.40 ident, 0.05 fresh.
+    pub const IDENT_QUERY: Self = Self {
+        alpha: 19_661,
+        beta: 16_384,
+        gamma: 26_214,
+        delta: 3_277,
+    };
+
+    #[inline]
+    pub const fn try_new(alpha: u32, beta: u32, gamma: u32, delta: u32) -> Option<Self> {
+        let sum = (alpha as u64) + (beta as u64) + (gamma as u64) + (delta as u64);
+        if sum == ScoreQ16::MAX_RAW as u64 {
+            Some(Self {
+                alpha,
+                beta,
+                gamma,
+                delta,
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn select(has_identifiers: bool) -> Self {
+        if has_identifiers {
+            Self::IDENT_QUERY
+        } else {
+            Self::NATURAL_QUERY
+        }
+    }
+
+    #[inline]
+    pub const fn alpha(self) -> u32 {
+        self.alpha
+    }
+
+    #[inline]
+    pub const fn beta(self) -> u32 {
+        self.beta
+    }
+
+    #[inline]
+    pub const fn gamma(self) -> u32 {
+        self.gamma
+    }
+
+    #[inline]
+    pub const fn delta(self) -> u32 {
+        self.delta
+    }
+}
+
+/// Fuses four Q0.16 scores using normalized Q0.16 weights (`u64` inner product `>> 16`).
+#[inline]
+pub const fn fuse_scores_q16(
+    w: FusionWeightsQ16,
+    s_dense: ScoreQ16,
+    s_sp: ScoreQ16,
+    s_id: ScoreQ16,
+    s_fresh: ScoreQ16,
+) -> ScoreQ16 {
+    let acc: u64 = (w.alpha as u64) * (s_dense.raw() as u64)
+        + (w.beta as u64) * (s_sp.raw() as u64)
+        + (w.gamma as u64) * (s_id.raw() as u64)
+        + (w.delta as u64) * (s_fresh.raw() as u64);
+    ScoreQ16::new_clamped((acc >> 16) as u32)
+}
+
+/// Normalizes a raw sparse dot product against a theoretical maximum into Q0.16.
+#[inline]
+pub const fn normalize_sparse_q16(raw_dot: u64, theoretical_max: u64) -> ScoreQ16 {
+    let denom = if theoretical_max == 0 {
+        1
+    } else {
+        theoretical_max
+    };
+    let scaled = (raw_dot as u128 * (ScoreQ16::MAX_RAW as u128)) / (denom as u128);
+    if scaled >= ScoreQ16::MAX_RAW as u128 {
+        ScoreQ16::ONE
+    } else {
+        ScoreQ16(scaled as u32)
+    }
+}
+
+/// Computes freshness score in Q0.16 with optional preferred-scope saturation.
+#[inline]
+pub const fn freshness_score_q16(
+    updated_epoch_days: u16,
+    now_epoch_days: u16,
+    doc_scope_tag_id: u16,
+    preferred_scope_tag_id: Option<u16>,
+) -> ScoreQ16 {
+    if let Some(tag) = preferred_scope_tag_id
+        && tag != 0
+        && doc_scope_tag_id == tag
+    {
+        return ScoreQ16::ONE;
+    }
+    let delta_days = now_epoch_days.saturating_sub(updated_epoch_days) as u32;
+    let raw_decay = delta_days.saturating_mul(64);
+    let decay = if raw_decay > ScoreQ16::MAX_RAW {
+        ScoreQ16::MAX_RAW
+    } else {
+        raw_decay
+    };
+    ScoreQ16(ScoreQ16::MAX_RAW - decay)
+}
+
+/// Hard and preferred scope tag filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScopeFilter {
+    pub hard_scope_tag_id: Option<u16>,
+    pub preferred_scope_tag_id: Option<u16>,
+}
+
+impl ScopeFilter {
+    #[inline]
+    pub const fn matches_hard(self, doc_scope_tag_id: u16) -> bool {
+        match self.hard_scope_tag_id {
+            Some(required) => doc_scope_tag_id == required,
+            None => true,
+        }
+    }
+}
+
+/// Section 4.2 L2 fallback predicate.
+#[inline]
+pub const fn should_fallback_to_l2(
+    live_candidate_count: usize,
+    top1_dense: ScoreQ16,
+    top1_sparse: ScoreQ16,
+    top1_ident: ScoreQ16,
+) -> bool {
+    live_candidate_count == 0
+        || (top1_dense.raw() < 22_938 && top1_sparse.raw() < 16_384 && top1_ident.raw() < 32_768)
+}
+
+/// Scored candidate for Stage 3 zero-decompression ranking & deduplication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScoredCandidate {
+    pub pack_id_hash: u64,
+    pub doc: LiveDocRef,
+    pub doc_key_hash: u64,
+    pub scope_tag_id: u16,
+    pub score_q16: ScoreQ16,
+    pub dense_q16: ScoreQ16,
+    pub sparse_q16: ScoreQ16,
+    pub ident_q16: ScoreQ16,
+    pub fresh_q16: ScoreQ16,
+}
+
+/// Sorts deterministically by `score_q16` DESC then `(pack_id_hash, gen_id, local_doc_id)` ASC,
+/// keeps at most `max_per_url` occurrences per `doc_key_hash`, and truncates to `top_k`.
+pub fn dedup_top_k_by_url(
+    mut candidates: Vec<ScoredCandidate>,
+    top_k: usize,
+    max_per_url: usize,
+) -> Vec<ScoredCandidate> {
+    if top_k == 0 || max_per_url == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+
+    candidates.sort_by(|a, b| {
+        let da = a.doc.get();
+        let db = b.doc.get();
+        b.score_q16.cmp(&a.score_q16).then_with(|| {
+            (a.pack_id_hash, da.gen_id, da.local_doc_id).cmp(&(
+                b.pack_id_hash,
+                db.gen_id,
+                db.local_doc_id,
+            ))
+        })
+    });
+
+    let mut counts: HashMap<u64, usize> = HashMap::new();
+    let mut out = Vec::with_capacity(top_k.min(candidates.len()));
+
+    for cand in candidates {
+        let count = counts.entry(cand.doc_key_hash).or_insert(0);
+        if *count < max_per_url {
+            *count += 1;
+            out.push(cand);
+            if out.len() == top_k {
+                break;
+            }
+        }
+    }
+
+    out
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_p4_score_fusion_bounded() {
+        let alpha: u32 = kani::any();
+        let beta: u32 = kani::any();
+        let gamma: u32 = kani::any();
+        let delta: u32 = kani::any();
+        let Some(w) = FusionWeightsQ16::try_new(alpha, beta, gamma, delta) else {
+            return;
+        };
+
+        let d: u32 = kani::any();
+        let sp: u32 = kani::any();
+        let id: u32 = kani::any();
+        let fr: u32 = kani::any();
+        kani::assume(d <= ScoreQ16::MAX_RAW);
+        kani::assume(sp <= ScoreQ16::MAX_RAW);
+        kani::assume(id <= ScoreQ16::MAX_RAW);
+        kani::assume(fr <= ScoreQ16::MAX_RAW);
+
+        let acc: u64 = (w.alpha() as u64) * (d as u64)
+            + (w.beta() as u64) * (sp as u64)
+            + (w.gamma() as u64) * (id as u64)
+            + (w.delta() as u64) * (fr as u64);
+        assert!(acc <= (ScoreQ16::MAX_RAW as u64) * (ScoreQ16::MAX_RAW as u64));
+
+        let out = fuse_scores_q16(
+            w,
+            ScoreQ16::new_clamped(d),
+            ScoreQ16::new_clamped(sp),
+            ScoreQ16::new_clamped(id),
+            ScoreQ16::new_clamped(fr),
+        );
+        assert!(out.raw() <= ScoreQ16::MAX_RAW);
+        assert_eq!(out.raw(), (acc >> 16) as u32);
+    }
+
+    #[kani::proof]
+    fn prove_p4_freshness_and_sparse_norm_bounded() {
+        let updated: u16 = kani::any();
+        let now: u16 = kani::any();
+        let doc_tag: u16 = kani::any();
+        let pref_tag: Option<u16> = kani::any();
+        let fresh = freshness_score_q16(updated, now, doc_tag, pref_tag);
+        assert!(fresh.raw() <= ScoreQ16::MAX_RAW);
+
+        let raw_dot: u64 = kani::any();
+        let max_dot: u64 = kani::any();
+        let sparse = normalize_sparse_q16(raw_dot, max_dot);
+        assert!(sparse.raw() <= ScoreQ16::MAX_RAW);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tombstone::DocRef;
+
+    fn make_cand(
+        pack: u64,
+        gen_id: u16,
+        local_doc_id: u32,
+        url_hash: u64,
+        score: u32,
+    ) -> ScoredCandidate {
+        ScoredCandidate {
+            pack_id_hash: pack,
+            doc: LiveDocRef::from_unchecked_for_test(DocRef {
+                gen_id,
+                local_doc_id,
+            }),
+            doc_key_hash: url_hash,
+            scope_tag_id: 0,
+            score_q16: ScoreQ16::new_clamped(score),
+            dense_q16: ScoreQ16::ZERO,
+            sparse_q16: ScoreQ16::ZERO,
+            ident_q16: ScoreQ16::ZERO,
+            fresh_q16: ScoreQ16::ZERO,
+        }
+    }
+
+    #[test]
+    fn weights_sum_to_one() {
+        assert_eq!(
+            FusionWeightsQ16::NATURAL_QUERY.alpha()
+                + FusionWeightsQ16::NATURAL_QUERY.beta()
+                + FusionWeightsQ16::NATURAL_QUERY.gamma()
+                + FusionWeightsQ16::NATURAL_QUERY.delta(),
+            ScoreQ16::MAX_RAW
+        );
+        assert_eq!(
+            FusionWeightsQ16::IDENT_QUERY.alpha()
+                + FusionWeightsQ16::IDENT_QUERY.beta()
+                + FusionWeightsQ16::IDENT_QUERY.gamma()
+                + FusionWeightsQ16::IDENT_QUERY.delta(),
+            ScoreQ16::MAX_RAW
+        );
+        assert!(FusionWeightsQ16::try_new(1, 2, 3, 4).is_none());
+        assert_eq!(
+            FusionWeightsQ16::select(true),
+            FusionWeightsQ16::IDENT_QUERY
+        );
+        assert_eq!(
+            FusionWeightsQ16::select(false),
+            FusionWeightsQ16::NATURAL_QUERY
+        );
+    }
+
+    #[test]
+    fn fuse_extremes() {
+        let w = FusionWeightsQ16::NATURAL_QUERY;
+        assert_eq!(
+            fuse_scores_q16(
+                w,
+                ScoreQ16::ZERO,
+                ScoreQ16::ZERO,
+                ScoreQ16::ZERO,
+                ScoreQ16::ZERO
+            ),
+            ScoreQ16::ZERO
+        );
+        assert_eq!(
+            fuse_scores_q16(
+                w,
+                ScoreQ16::ONE,
+                ScoreQ16::ONE,
+                ScoreQ16::ONE,
+                ScoreQ16::ONE
+            ),
+            ScoreQ16::ONE
+        );
+    }
+
+    #[test]
+    fn sparse_norm_and_freshness() {
+        assert_eq!(normalize_sparse_q16(0, 0), ScoreQ16::ZERO);
+        assert_eq!(normalize_sparse_q16(10, 0), ScoreQ16::ONE);
+        assert_eq!(normalize_sparse_q16(50, 100), ScoreQ16(32_768));
+        assert_eq!(normalize_sparse_q16(200, 100), ScoreQ16::ONE);
+
+        assert_eq!(freshness_score_q16(0, 10_000, 7, Some(7)), ScoreQ16::ONE);
+        assert_eq!(
+            freshness_score_q16(0, 10, 0, Some(0)),
+            ScoreQ16(65_536 - 640)
+        );
+        assert_eq!(freshness_score_q16(0, 2000, 1, None), ScoreQ16::ZERO);
+        assert_eq!(freshness_score_q16(100, 90, 1, None), ScoreQ16::ONE);
+    }
+
+    #[test]
+    fn scope_filter_and_fallback() {
+        let sf = ScopeFilter {
+            hard_scope_tag_id: Some(42),
+            preferred_scope_tag_id: None,
+        };
+        assert!(sf.matches_hard(42));
+        assert!(!sf.matches_hard(7));
+        assert!(ScopeFilter::default().matches_hard(99));
+
+        assert!(should_fallback_to_l2(
+            0,
+            ScoreQ16::ONE,
+            ScoreQ16::ONE,
+            ScoreQ16::ONE
+        ));
+        assert!(should_fallback_to_l2(
+            5,
+            ScoreQ16(22_937),
+            ScoreQ16(16_383),
+            ScoreQ16(32_767)
+        ));
+        assert!(!should_fallback_to_l2(
+            5,
+            ScoreQ16(22_938),
+            ScoreQ16(0),
+            ScoreQ16(0)
+        ));
+    }
+
+    #[test]
+    fn dedup_deterministic_and_bounded() {
+        let cands = vec![
+            make_cand(2, 0, 1, 100, 50_000),
+            make_cand(1, 0, 2, 100, 50_000),
+            make_cand(1, 0, 1, 100, 50_000),
+            make_cand(1, 0, 3, 200, 60_000),
+            make_cand(1, 0, 4, 300, 40_000),
+        ];
+        let out = dedup_top_k_by_url(cands, 4, DEFAULT_MAX_PER_URL);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].doc_key_hash, 200);
+        assert_eq!(
+            out[1].doc.get(),
+            DocRef {
+                gen_id: 0,
+                local_doc_id: 1
+            }
+        );
+        assert_eq!(
+            out[2].doc.get(),
+            DocRef {
+                gen_id: 0,
+                local_doc_id: 2
+            }
+        );
+        assert_eq!(out[3].doc_key_hash, 300);
+    }
+}

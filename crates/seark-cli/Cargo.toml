@@ -1,0 +1,26 @@
+[package]
+name = "seark-cli"
+description = "Command-line interface and MCP entrypoint for the seark local-first hybrid search & grounding engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "seark"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["os-mmap", "simd"]
+os-mmap = ["seark-io/os-mmap", "seark-mmap/os-mmap"]
+simd = ["seark-simd/simd"]
+
+[dependencies]
+seark-core = { path = "../seark-core" }
+seark-io = { path = "../seark-io", default-features = false }
+seark-mmap = { path = "../seark-mmap", default-features = false }
+seark-simd = { path = "../seark-simd", default-features = false }

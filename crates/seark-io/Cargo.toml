@@ -1,0 +1,19 @@
+[package]
+name = "seark-io"
+description = "Safe system shell for seark: privilege-free 3-OS atomic ACTIVE_REV switching and zero-copy pack mounting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["os-mmap"]
+os-mmap = ["seark-mmap/os-mmap"]
+
+[dependencies]
+seark-core = { path = "../seark-core" }
+seark-mmap = { path = "../seark-mmap", default-features = false }

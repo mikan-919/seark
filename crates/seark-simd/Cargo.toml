@@ -1,0 +1,18 @@
+[package]
+name = "seark-simd"
+description = "Multi-architecture SIMD leaf kernels (AVX2 / POPCNT / NEON) with safe scalar fallback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["simd"]
+simd = []
+
+[dependencies]
+seark-core = { path = "../seark-core" }

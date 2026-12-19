@@ -1,0 +1,7 @@
+/target
+/result
+/result-*
+*.srk
+tombstones.bin
+ACTIVE_REV
+ACTIVE_REV.tmp

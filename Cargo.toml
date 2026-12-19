@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/seark-core",
+    "crates/seark-mmap",
+    "crates/seark-simd",
+    "crates/seark-io",
+    "crates/seark-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mikan-919/seark"
+rust-version = "1.88"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
