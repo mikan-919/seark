@@ -4,6 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod rustdoc_ingest;
+pub mod workspace_hints;
+
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -263,11 +266,33 @@ pub struct VerifiedPackBundle {
 }
 
 impl VerifiedPackBundle {
-    /// Maps and verifies `base.srk`, zero or more `delta-*.srk` files, and optional `tombstones.bin`.
+    /// Maps and performs full cryptographic (`BLAKE3` + `CRC32C`) and structural verification
+    /// of `base.srk`, zero or more `delta-*.srk` files, and optional `tombstones.bin`.
+    /// Intended for `seark verify` and post-download ingestion checks.
     pub fn open_and_verify(
         base_path: &Path,
         delta_paths: &[PathBuf],
         tombstones_path: Option<&Path>,
+    ) -> Result<Self, PackIoError> {
+        Self::open_internal(base_path, delta_paths, tombstones_path, true)
+    }
+
+    /// Cold-mounts an already-verified local `.srk` bundle in `< 1 ms` using zero-copy
+    /// Copy-on-Write OS mappings, `O(section_count)` P1 structural bounds verification
+    /// (`SrkView::parse_structural`), and `tombstones.bin` BLAKE3 verification.
+    pub fn open_fast_mount(
+        base_path: &Path,
+        delta_paths: &[PathBuf],
+        tombstones_path: Option<&Path>,
+    ) -> Result<Self, PackIoError> {
+        Self::open_internal(base_path, delta_paths, tombstones_path, false)
+    }
+
+    fn open_internal(
+        base_path: &Path,
+        delta_paths: &[PathBuf],
+        tombstones_path: Option<&Path>,
+        full_checksum: bool,
     ) -> Result<Self, PackIoError> {
         let start = Instant::now();
         let base = MappedBuffer::open_readonly_cow(base_path)?;
@@ -280,7 +305,8 @@ impl VerifiedPackBundle {
             None => None,
         };
 
-        let report = verify_mapped_bundle(&base, &deltas, tombstones.as_ref(), start)?;
+        let report =
+            verify_mapped_bundle(&base, &deltas, tombstones.as_ref(), start, full_checksum)?;
         Ok(Self {
             base,
             deltas,
@@ -315,8 +341,13 @@ fn verify_mapped_bundle(
     deltas: &[MappedBuffer],
     tombstones: Option<&MappedBuffer>,
     start: Instant,
+    full_checksum: bool,
 ) -> Result<BundleVerifyReport, PackIoError> {
-    let base_view = SrkView::parse(base.as_slice())?;
+    let base_view = if full_checksum {
+        SrkView::parse(base.as_slice())?
+    } else {
+        SrkView::parse_structural(base.as_slice())?
+    };
     let base_hdr = base_view.header();
     if base_hdr.generation_id != 0 {
         return Err(PackIoError::InvalidBaseGeneration(base_hdr.generation_id));
@@ -338,7 +369,11 @@ fn verify_mapped_bundle(
 
     let mut prev_gen = 0u16;
     for delta_buf in deltas {
-        let view = SrkView::parse(delta_buf.as_slice())?;
+        let view = if full_checksum {
+            SrkView::parse(delta_buf.as_slice())?
+        } else {
+            SrkView::parse_structural(delta_buf.as_slice())?
+        };
         let hdr = view.header();
         if hdr.pack_id_hash != pack_id_hash {
             return Err(PackIoError::PackIdMismatch {
@@ -546,8 +581,12 @@ mod tests {
         let tb_path = dir.join("tombstones.bin");
         fs::write(&tb_path, tb.build().expect("build tb")).expect("write tb");
 
-        let bundle = VerifiedPackBundle::open_and_verify(&base_path, &[delta_path], Some(&tb_path))
-            .expect("verify bundle");
+        let bundle = VerifiedPackBundle::open_and_verify(
+            &base_path,
+            std::slice::from_ref(&delta_path),
+            Some(&tb_path),
+        )
+        .expect("verify bundle");
         let rep = bundle.report();
         assert_eq!(rep.pack_id_hash, pack_id);
         assert_eq!(rep.model_id_hash, model_id);
@@ -558,7 +597,12 @@ mod tests {
         assert_eq!(rep.live_docs, 107);
         assert!(!rep.compaction_needed);
 
+        let fast = VerifiedPackBundle::open_fast_mount(&base_path, &[delta_path], Some(&tb_path))
+            .expect("fast mount");
+        assert_eq!(fast.report().live_docs, 107);
+
         set_file_readonly(&base_path).expect("set readonly");
+        // Restore write permission before temp cleanup for Windows portability.
         if let Ok(meta) = fs::metadata(&base_path) {
             let mut perms = meta.permissions();
             #[allow(clippy::permissions_set_readonly_false)]

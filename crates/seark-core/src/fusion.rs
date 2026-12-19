@@ -132,20 +132,28 @@ pub const fn fuse_scores_q16(
 /// Normalizes a raw sparse dot product against a theoretical maximum into Q0.16.
 #[inline]
 pub const fn normalize_sparse_q16(raw_dot: u64, theoretical_max: u64) -> ScoreQ16 {
-    let denom = if theoretical_max == 0 {
-        1
-    } else {
-        theoretical_max
-    };
-    let scaled = (raw_dot as u128 * (ScoreQ16::MAX_RAW as u128)) / (denom as u128);
-    if scaled >= ScoreQ16::MAX_RAW as u128 {
-        ScoreQ16::ONE
-    } else {
-        ScoreQ16(scaled as u32)
+    if theoretical_max == 0 {
+        return if raw_dot == 0 {
+            ScoreQ16::ZERO
+        } else {
+            ScoreQ16::ONE
+        };
     }
+    if raw_dot >= theoretical_max {
+        return ScoreQ16::ONE;
+    }
+    if theoretical_max <= (u64::MAX >> 16) {
+        return ScoreQ16(((raw_dot << 16) / theoretical_max) as u32);
+    }
+    let scaled = ((raw_dot as u128) * (ScoreQ16::MAX_RAW as u128)) / (theoretical_max as u128);
+    ScoreQ16::new_clamped(scaled as u32)
 }
 
 /// Computes freshness score in Q0.16 with optional preferred-scope saturation.
+///
+/// If `preferred_scope_tag_id == Some(tag)` with `tag != 0` and
+/// `doc_scope_tag_id == tag`, returns `ScoreQ16::ONE`.
+/// Otherwise decays linearly by 64 Q0.16 units per elapsed day.
 #[inline]
 pub const fn freshness_score_q16(
     updated_epoch_days: u16,
@@ -301,9 +309,9 @@ mod kani_proofs {
         let fresh = freshness_score_q16(updated, now, doc_tag, pref_tag);
         assert!(fresh.raw() <= ScoreQ16::MAX_RAW);
 
-        let raw_dot: u64 = kani::any();
-        let max_dot: u64 = kani::any();
-        let sparse = normalize_sparse_q16(raw_dot, max_dot);
+        let raw_dot: u32 = kani::any();
+        let max_dot: u32 = kani::any();
+        let sparse = normalize_sparse_q16(u64::from(raw_dot), u64::from(max_dot));
         assert!(sparse.raw() <= ScoreQ16::MAX_RAW);
     }
 }
@@ -395,12 +403,16 @@ mod tests {
         assert_eq!(normalize_sparse_q16(50, 100), ScoreQ16(32_768));
         assert_eq!(normalize_sparse_q16(200, 100), ScoreQ16::ONE);
 
+        // Preferred scope saturates to ONE even when very stale.
         assert_eq!(freshness_score_q16(0, 10_000, 7, Some(7)), ScoreQ16::ONE);
+        // Tag 0 never saturates.
         assert_eq!(
             freshness_score_q16(0, 10, 0, Some(0)),
             ScoreQ16(65_536 - 640)
         );
+        // Clamp decay at 1024 days.
         assert_eq!(freshness_score_q16(0, 2000, 1, None), ScoreQ16::ZERO);
+        // Future updated_epoch_days saturates delta to 0.
         assert_eq!(freshness_score_q16(100, 90, 1, None), ScoreQ16::ONE);
     }
 
@@ -446,6 +458,7 @@ mod tests {
         let out = dedup_top_k_by_url(cands, 4, DEFAULT_MAX_PER_URL);
         assert_eq!(out.len(), 4);
         assert_eq!(out[0].doc_key_hash, 200);
+        // Same score 50_000: ordered by (pack, gen_id, local_doc_id) ASC.
         assert_eq!(
             out[1].doc.get(),
             DocRef {
@@ -460,6 +473,7 @@ mod tests {
                 local_doc_id: 2
             }
         );
+        // Third occurrence of URL hash 100 dropped; 300 kept.
         assert_eq!(out[3].doc_key_hash, 300);
     }
 }

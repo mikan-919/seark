@@ -238,6 +238,7 @@ impl<'a> TombstoneFileView<'a> {
             });
         }
 
+        // Pairwise non-overlap across bitsets.
         for i in 0..entries.len() {
             let a_start = u64::from(entries[i].bitset_off);
             let a_end = a_start + u64::from(entries[i].bitset_byte_len);
@@ -420,6 +421,7 @@ impl TombstoneFileBuilder {
         out[0x00..0x08].copy_from_slice(&TOMBS_MAGIC);
         out[0x08..0x0A].copy_from_slice(&TOMBS_VERSION.to_le_bytes());
         out[0x0A..0x0C].copy_from_slice(&gen_count.to_le_bytes());
+        // reserved 0x0C..0x10 already zero
         out[0x10..0x18].copy_from_slice(&self.pack_id_hash.to_le_bytes());
         out[0x18..0x20].copy_from_slice(&self.tombstone_seq.to_le_bytes());
 
@@ -427,6 +429,7 @@ impl TombstoneFileBuilder {
             let off = (TOMBS_HEADER_LEN + (i as u64) * TOMBS_DIR_ENTRY_LEN) as usize;
             let (bitset_off, bitset_len) = layout[i];
             out[off..off + 2].copy_from_slice(&g.gen_id.to_le_bytes());
+            // pad already zero
             out[off + 4..off + 8].copy_from_slice(&g.num_docs.to_le_bytes());
             out[off + 8..off + 12].copy_from_slice(&bitset_off.to_le_bytes());
             out[off + 12..off + 16].copy_from_slice(&bitset_len.to_le_bytes());
@@ -643,15 +646,48 @@ impl<'a> OverlayTombstones<'a> {
 }
 
 #[cfg(kani)]
+impl<'a> TombstoneFileView<'a> {
+    fn from_validated_for_kani(
+        buf: CheckedSlice<'a>,
+        pack_id_hash: u64,
+        entries: Vec<TombstoneGenEntry>,
+    ) -> Self {
+        Self {
+            buf,
+            pack_id_hash,
+            tombstone_seq: 1,
+            entries,
+            footer_blake3: [0u8; 32],
+        }
+    }
+}
+
+#[cfg(kani)]
+impl<'a> OverlayTombstones<'a> {
+    fn from_validated_for_kani(
+        pack_id_hash: u64,
+        layers: Vec<PackGenLayer<'a>>,
+        sidecar: Option<TombstoneFileView<'a>>,
+    ) -> Self {
+        Self {
+            pack_id_hash,
+            layers,
+            sidecar,
+        }
+    }
+}
+
+#[cfg(kani)]
 mod kani_proofs {
     use super::*;
 
     #[kani::proof]
+    #[kani::unwind(4)]
     fn prove_p2_deleted_doc_never_admitted() {
         let base_pack: [u8; 2] = kani::any();
         let delta_pack: [u8; 2] = kani::any();
-        let base_sc: [u8; 2] = [0b1010_0101, 0b0011_1100];
-        let delta_sc: [u8; 2] = [0b0101_1010, 0b1100_0011];
+        let base_sc: [u8; 2] = kani::any();
+        let delta_sc: [u8; 2] = kani::any();
 
         let pack_id = 0x1234_5678_9ABC_DEF0u64;
         let layers = vec![
@@ -667,26 +703,29 @@ mod kani_proofs {
             },
         ];
 
-        let mut sc_bytes = [0u8; 32 + 32 + 4 + 32];
-        sc_bytes[0..8].copy_from_slice(&TOMBS_MAGIC);
-        sc_bytes[8..10].copy_from_slice(&TOMBS_VERSION.to_le_bytes());
-        sc_bytes[10..12].copy_from_slice(&2u16.to_le_bytes());
-        sc_bytes[16..24].copy_from_slice(&pack_id.to_le_bytes());
-        sc_bytes[32..34].copy_from_slice(&0u16.to_le_bytes());
-        sc_bytes[36..40].copy_from_slice(&16u32.to_le_bytes());
-        sc_bytes[40..44].copy_from_slice(&64u32.to_le_bytes());
-        sc_bytes[44..48].copy_from_slice(&2u32.to_le_bytes());
-        sc_bytes[48..50].copy_from_slice(&1u16.to_le_bytes());
-        sc_bytes[52..56].copy_from_slice(&16u32.to_le_bytes());
-        sc_bytes[56..60].copy_from_slice(&66u32.to_le_bytes());
-        sc_bytes[60..64].copy_from_slice(&2u32.to_le_bytes());
-        sc_bytes[64..66].copy_from_slice(&base_sc);
-        sc_bytes[66..68].copy_from_slice(&delta_sc);
-        let digest = blake3_hash(&sc_bytes[..68]);
-        sc_bytes[68..100].copy_from_slice(&digest);
-
-        let sidecar = TombstoneFileView::parse(&sc_bytes).ok();
-        let overlay = OverlayTombstones::new(pack_id, layers, sidecar).unwrap();
+        let mut sc_buf = [0u8; 4];
+        sc_buf[0..2].copy_from_slice(&base_sc);
+        sc_buf[2..4].copy_from_slice(&delta_sc);
+        let sc_entries = vec![
+            TombstoneGenEntry {
+                gen_id: 0,
+                num_docs: 16,
+                bitset_off: 0,
+                bitset_byte_len: 2,
+            },
+            TombstoneGenEntry {
+                gen_id: 1,
+                num_docs: 16,
+                bitset_off: 2,
+                bitset_byte_len: 2,
+            },
+        ];
+        let sidecar = Some(TombstoneFileView::from_validated_for_kani(
+            CheckedSlice::new(&sc_buf),
+            pack_id,
+            sc_entries,
+        ));
+        let overlay = OverlayTombstones::from_validated_for_kani(pack_id, layers, sidecar);
 
         let doc = DocRef {
             gen_id: kani::any(),

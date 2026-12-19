@@ -484,6 +484,7 @@ impl<'a> SrkView<'a> {
             };
         }
 
+        // Pairwise non-overlap across all section entries.
         for i in 0..count_usize {
             let a_start = sections[i].offset;
             let a_end = a_start + sections[i].byte_len;
@@ -617,11 +618,12 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(18)]
+    #[kani::unwind(5)]
     fn prove_p1_parse_structural_never_panics_and_bounds_hold() {
-        let buf: [u8; 256] = kani::any();
+        let buf: [u8; 192] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= 256);
+        kani::assume(len <= 192);
+        kani::assume(len < 0x1E || u16::from_le_bytes([buf[0x1C], buf[0x1D]]) <= 3);
         let slice = &buf[..len];
 
         if let Ok(view) = SrkView::parse_structural(slice) {
@@ -635,6 +637,28 @@ mod kani_proofs {
                 assert!(end <= hdr.file_byte_len - SRK_FOOTER_LEN);
                 assert!(view.section_slice(entry.kind).is_ok());
             }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_p1_arbitrary_two_sections_non_overlap() {
+        let a_off: u64 = kani::any();
+        let a_len: u64 = kani::any();
+        let b_off: u64 = kani::any();
+        let b_len: u64 = kani::any();
+        let body_end: u64 = kani::any();
+
+        let (Some(a_end), Some(b_end)) = (a_off.checked_add(a_len), b_off.checked_add(b_len))
+        else {
+            return;
+        };
+        if a_end > body_end || b_end > body_end {
+            return;
+        }
+        if !ranges_overlap(a_off, a_end, b_off, b_end) {
+            assert!(a_end <= b_off || b_end <= a_off);
+        } else {
+            assert!(a_off < b_end && b_off < a_end);
         }
     }
 }

@@ -1,24 +1,35 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `seark` CLI — deterministic `.srk` v1 pack builder, tombstone builder, and zero-copy verifier.
+//! `seark` CLI — deterministic `.srk` v1 pack builder (TSV/Markdown & `rustdoc` HTML),
+//! tombstone builder, zero-copy bundle verifier, L1 hybrid search engine, and benchmark runner.
 
 #![forbid(unsafe_code)]
+
+mod eval_bench;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use seark_core::hash::xxh3_64;
-use seark_core::ident_index::{
-    IdentEntry, IdentIndex, expand_symbol_index_terms, extract_query_identifiers,
+use seark_core::l1_engine::{
+    PackMount, SearchKernels, SearchParams, default_dense_adc, search_packs_with_kernels,
 };
-use seark_core::srk_format::{DenseQuant, SectionKind, SrkFlags};
+use seark_core::rabitq::{encode_rabitq_doc, encode_sq4_doc};
+use seark_core::section_codec::{
+    DocMetaInput, build_body_section, build_ident_section, build_metadata_section,
+    build_sparse_section, encode_text_dense_f32, pack_binary1b_from_f32, tokenize_sparse_terms,
+};
+use seark_core::srk_format::{DenseQuant, SectionKind, SrkFlags, SrkView};
 use seark_core::srk_writer::{SrkBuilder, SrkPackMeta, SrkSectionInput, encode_tombstone_bitset};
-use seark_core::tombstone::TombstoneFileBuilder;
+use seark_core::tombstone::{TombstoneFileBuilder, TombstoneFileView};
+use seark_io::rustdoc_ingest::{RustdocIngestOptions, ingest_rustdoc_html_dir};
+use seark_io::workspace_hints::resolve_workspace_hints;
 use seark_io::{VerifiedPackBundle, verify_single_srk};
 
-const DEFAULT_MODEL_ID: &str = "seark-m0-binary1b-v1";
+const DEFAULT_MODEL_ID: &str = "seark-m1-featurehash-v1";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,10 +40,14 @@ enum PackMode {
 
 #[derive(Debug, Clone)]
 struct ChunkRecord {
-    doc_key: String,
-    text: String,
+    url: String,
+    anchor: String,
+    title: String,
+    breadcrumb: String,
+    doc_type: String,
+    scope_tag: String,
     updated_epoch_days: u16,
-    scope_tag_id: u16,
+    body_text: String,
 }
 
 fn verify_simd_kernel_sanity() -> Result<(), String> {
@@ -41,7 +56,43 @@ fn verify_simd_kernel_sanity() -> Result<(), String> {
     if got != 40_705 {
         return Err(format!("SIMD self-check failed: expected 40705, got {got}"));
     }
+    let lut = [[10u8; 16], [20u8; 16]];
+    let lut_sum = seark_simd::rabitq_lut_sum_u8(&lut, &[0x35u8]);
+    if lut_sum != 30 {
+        return Err(format!(
+            "RaBitQ LUT self-check failed: expected 30, got {lut_sum}"
+        ));
+    }
     Ok(())
+}
+
+fn simd_dense_adc(q_i8: &[i8], d_bytes: &[u8], quant: DenseQuant, dense_dim: usize) -> i32 {
+    match quant {
+        DenseQuant::Binary1b if q_i8.len() == d_bytes.len() * 8 => {
+            seark_simd::asymmetric_dot_binary1b(q_i8, d_bytes)
+        }
+        DenseQuant::Sq4 if q_i8.len() == d_bytes.len() * 2 => {
+            // Centered SQ4 integer dot: sum q_i * (nibble_i - 8) = sum q_i * nibble_i - 8 * sum q_i.
+            let raw = seark_simd::sq4_nibble_dot_i8(q_i8, d_bytes);
+            let q_sum: i32 = q_i8.iter().map(|&x| i32::from(x)).sum();
+            raw.wrapping_sub(8i32.wrapping_mul(q_sum))
+        }
+        _ => default_dense_adc(q_i8, d_bytes, quant, dense_dim),
+    }
+}
+
+fn simd_search_kernels() -> SearchKernels<'static> {
+    SearchKernels {
+        dense_adc: &simd_dense_adc,
+        rabitq_lut_sum: &seark_simd::rabitq_lut_sum_u8,
+    }
+}
+
+fn current_epoch_days() -> u16 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    u16::try_from(secs / 86_400).unwrap_or(u16::MAX)
 }
 
 fn main() -> ExitCode {
@@ -79,6 +130,8 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
         "verify" => cmd_verify(&args[1..]),
+        "search" => cmd_search(&args[1..]),
+        "bench" => cmd_bench(&args[1..]),
         other => Err(format!("unknown command '{other}'; run 'seark --help'")),
     }
 }
@@ -89,10 +142,12 @@ fn print_help() {
 seark {VERSION} — Clean-room local-first sparse-dense hybrid search & MCP grounding engine
 
 USAGE:
-    seark pack build --input <dir> --out <file.srk> [--mode embed_url_only|full_text] [--gen-id 0] [--pack-id <name>] [--dense-dim 512] [--tombstones-out <tombstones.bin>]
+    seark pack build (--input <dir> | --rustdoc-html <dir>) --out <file.srk> [--mode embed_url_only|full_text] [--quant rabitq|binary1b] [--fine-sq4] [--gen-id 0] [--pack-id <name>] [--scope-tag <tag>] [--url-prefix <url>] [--max-files <N>] [--max-chunks <N>] [--dense-dim 512] [--tombstones-out <tombstones.bin>]
     seark pack build --tombstones-only --pack-id <name> --seq <u64> --spec <gen:num_docs:id1,id2;...> --out <tombstones.bin>
     seark pack tombstones --pack-id <name> --seq <u64> --spec <gen:num_docs:id1,id2;...> --out <tombstones.bin>
     seark verify <base.srk> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--json]
+    seark search <query> --packs <p1.srk[,p2.srk]> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--top-k 5] [--max-per-url 2] [--scope <tag>] [--prefer-scope <tag>] [--workspace-hints [--workspace-dir <dir>]] [--json]
+    seark bench <base.srk> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--iters 3] [--json]
 
 OPTIONS:
     -h, --help       Print help information
@@ -111,10 +166,17 @@ fn cmd_pack_build(args: &[String]) -> Result<(), String> {
     }
 
     let mut input_dir: Option<PathBuf> = None;
+    let mut rustdoc_dir: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut mode = PackMode::EmbedUrlOnly;
+    let mut quant = DenseQuant::RaBitQ;
+    let mut fine_sq4 = false;
     let mut gen_id: u16 = 0;
     let mut pack_id_name = String::from("default-pack");
+    let mut scope_tag = String::from("default");
+    let mut url_prefix = String::from("https://doc.rust-lang.org/std");
+    let mut max_files: Option<usize> = None;
+    let mut max_chunks: Option<usize> = None;
     let mut dense_dim: u16 = 512;
     let mut tombstones_out: Option<PathBuf> = None;
 
@@ -122,6 +184,9 @@ fn cmd_pack_build(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--input" => input_dir = Some(PathBuf::from(next_val(args, &mut i, "--input")?)),
+            "--rustdoc-html" => {
+                rustdoc_dir = Some(PathBuf::from(next_val(args, &mut i, "--rustdoc-html")?))
+            }
             "--out" => out_path = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
             "--mode" => {
                 let raw = next_val(args, &mut i, "--mode")?;
@@ -135,12 +200,41 @@ fn cmd_pack_build(args: &[String]) -> Result<(), String> {
                     }
                 };
             }
+            "--quant" => {
+                let raw = next_val(args, &mut i, "--quant")?;
+                quant = match raw {
+                    "rabitq" => DenseQuant::RaBitQ,
+                    "binary1b" => DenseQuant::Binary1b,
+                    _ => {
+                        return Err(format!(
+                            "invalid --quant '{raw}' (expected rabitq|binary1b)"
+                        ));
+                    }
+                };
+            }
+            "--fine-sq4" => fine_sq4 = true,
             "--gen-id" => {
                 gen_id = next_val(args, &mut i, "--gen-id")?
                     .parse::<u16>()
                     .map_err(|_| "invalid --gen-id integer".to_owned())?;
             }
             "--pack-id" => pack_id_name = next_val(args, &mut i, "--pack-id")?.to_owned(),
+            "--scope-tag" => scope_tag = next_val(args, &mut i, "--scope-tag")?.to_owned(),
+            "--url-prefix" => url_prefix = next_val(args, &mut i, "--url-prefix")?.to_owned(),
+            "--max-files" => {
+                max_files = Some(
+                    next_val(args, &mut i, "--max-files")?
+                        .parse::<usize>()
+                        .map_err(|_| "invalid --max-files integer".to_owned())?,
+                );
+            }
+            "--max-chunks" => {
+                max_chunks = Some(
+                    next_val(args, &mut i, "--max-chunks")?
+                        .parse::<usize>()
+                        .map_err(|_| "invalid --max-chunks integer".to_owned())?,
+                );
+            }
             "--dense-dim" => {
                 dense_dim = next_val(args, &mut i, "--dense-dim")?
                     .parse::<u16>()
@@ -154,22 +248,53 @@ fn cmd_pack_build(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let input_dir = input_dir.ok_or_else(|| "missing required --input <dir>".to_owned())?;
+    if input_dir.is_some() == rustdoc_dir.is_some() {
+        return Err("provide exactly one of --input <dir> or --rustdoc-html <dir>".to_owned());
+    }
     let out_path = out_path.ok_or_else(|| "missing required --out <file.srk>".to_owned())?;
     if !(64..=4096).contains(&dense_dim) || !dense_dim.is_multiple_of(64) {
         return Err("--dense-dim must be a multiple of 64 in 64..=4096".to_owned());
     }
 
-    let chunks = load_chunks(&input_dir)?;
+    let now_days = current_epoch_days();
+    let (chunks, tombstones_by_gen) = if let Some(ref rd_root) = rustdoc_dir {
+        let opts = RustdocIngestOptions {
+            url_prefix,
+            root_crate: None,
+            scope_tag: scope_tag.clone(),
+            updated_epoch_days: now_days,
+            max_files,
+            max_chunks,
+            max_body_chars: 1_200,
+        };
+        let ingested = ingest_rustdoc_html_dir(rd_root, &opts)
+            .map_err(|e| format!("rustdoc ingest failed: {e}"))?;
+        let mapped: Vec<ChunkRecord> = ingested
+            .into_iter()
+            .map(|c| ChunkRecord {
+                url: c.url,
+                anchor: c.anchor,
+                title: c.title,
+                breadcrumb: c.breadcrumb,
+                doc_type: c.doc_type,
+                scope_tag: c.scope_tag,
+                updated_epoch_days: c.updated_epoch_days,
+                body_text: c.body_text,
+            })
+            .collect();
+        (mapped, BTreeMap::new())
+    } else {
+        let dir = input_dir.as_ref().expect("checked");
+        let loaded = load_chunks(dir, &scope_tag, now_days)?;
+        let tb = load_tombstones_txt(&dir.join("tombstones.txt"))?;
+        (loaded, tb)
+    };
+
     if chunks.is_empty() {
-        return Err(format!(
-            "no chunks found in '{}' (provide chunks.tsv or *.md / *.txt files)",
-            input_dir.display()
-        ));
+        return Err("no chunks found in input source".to_owned());
     }
     let num_docs =
         u32::try_from(chunks.len()).map_err(|_| "document count exceeds u32::MAX".to_owned())?;
-    let tombstones_by_gen = load_tombstones_txt(&input_dir.join("tombstones.txt"))?;
     let local_deleted: Vec<u32> = tombstones_by_gen
         .get(&gen_id)
         .map(|s| s.iter().copied().filter(|&id| id < num_docs).collect())
@@ -182,6 +307,9 @@ fn cmd_pack_build(args: &[String]) -> Result<(), String> {
     if gen_id > 0 {
         flag_bits |= SrkFlags::IS_DELTA;
     }
+    if fine_sq4 {
+        flag_bits |= SrkFlags::HAS_FINE_DENSE;
+    }
     if mode == PackMode::FullText {
         flag_bits |= SrkFlags::HAS_BODY_CHUNKS;
     }
@@ -189,7 +317,53 @@ fn cmd_pack_build(args: &[String]) -> Result<(), String> {
 
     let tombstone_payload = encode_tombstone_bitset(num_docs, &local_deleted)
         .map_err(|e| format!("failed to encode inline tombstones: {e}"))?;
-    let (ident_elem_count, ident_payload) = build_identifier_inverted(&chunks);
+
+    let dim_usize = usize::from(dense_dim);
+    let coarse_stride = match quant {
+        DenseQuant::RaBitQ => 4 + dim_usize / 8,
+        DenseQuant::Binary1b => dim_usize / 8,
+        _ => unreachable!(),
+    };
+    let mut dense_coarse_payload = Vec::with_capacity(chunks.len() * coarse_stride);
+    let mut dense_fine_payload = if fine_sq4 {
+        Vec::with_capacity(chunks.len() * (4 + dim_usize / 2))
+    } else {
+        Vec::new()
+    };
+    let mut sparse_docs = Vec::with_capacity(chunks.len());
+    let mut ident_texts = Vec::with_capacity(chunks.len());
+    let mut meta_inputs = Vec::with_capacity(chunks.len());
+
+    for c in &chunks {
+        let indexable = format!("{} {} {}", c.title, c.breadcrumb, c.body_text);
+        let emb = encode_text_dense_f32(&indexable, dim_usize);
+        match quant {
+            DenseQuant::RaBitQ => dense_coarse_payload.extend_from_slice(&encode_rabitq_doc(&emb)),
+            DenseQuant::Binary1b => {
+                dense_coarse_payload.extend_from_slice(&pack_binary1b_from_f32(&emb))
+            }
+            _ => unreachable!(),
+        }
+        if fine_sq4 {
+            dense_fine_payload.extend_from_slice(&encode_sq4_doc(&emb));
+        }
+        sparse_docs.push(tokenize_sparse_terms(&indexable));
+        ident_texts.push(indexable);
+        meta_inputs.push(DocMetaInput {
+            url: c.url.clone(),
+            anchor: c.anchor.clone(),
+            title: c.title.clone(),
+            breadcrumb: c.breadcrumb.clone(),
+            doc_type: c.doc_type.clone(),
+            updated_epoch_days: c.updated_epoch_days,
+            scope_tag: c.scope_tag.clone(),
+        });
+    }
+
+    let sparse_payload = build_sparse_section(&sparse_docs);
+    let ident_refs: Vec<&str> = ident_texts.iter().map(String::as_str).collect();
+    let (ident_elem_count, ident_payload) = build_ident_section(&ident_refs);
+    let meta_payload = build_metadata_section(&meta_inputs);
 
     let mut sections = vec![
         SrkSectionInput {
@@ -202,28 +376,45 @@ fn cmd_pack_build(args: &[String]) -> Result<(), String> {
             kind: SectionKind::DenseCoarse,
             flags: 0,
             elem_count: u64::from(num_docs),
-            payload: build_dense_coarse(&chunks, dense_dim),
-        },
-        SrkSectionInput {
-            kind: SectionKind::IdentifierInverted,
-            flags: 0,
-            elem_count: ident_elem_count,
-            payload: ident_payload,
-        },
-        SrkSectionInput {
-            kind: SectionKind::CompactMetadata,
-            flags: 0,
-            elem_count: u64::from(num_docs),
-            payload: build_compact_metadata(&chunks),
+            payload: dense_coarse_payload,
         },
     ];
 
+    if fine_sq4 {
+        sections.push(SrkSectionInput {
+            kind: SectionKind::DenseFine,
+            flags: 0,
+            elem_count: u64::from(num_docs),
+            payload: dense_fine_payload,
+        });
+    }
+
+    sections.push(SrkSectionInput {
+        kind: SectionKind::SparseInverted,
+        flags: 0,
+        elem_count: u64::from(num_docs),
+        payload: sparse_payload,
+    });
+    sections.push(SrkSectionInput {
+        kind: SectionKind::IdentifierInverted,
+        flags: 0,
+        elem_count: ident_elem_count,
+        payload: ident_payload,
+    });
+    sections.push(SrkSectionInput {
+        kind: SectionKind::CompactMetadata,
+        flags: 0,
+        elem_count: u64::from(num_docs),
+        payload: meta_payload,
+    });
+
     if mode == PackMode::FullText {
+        let body_refs: Vec<&str> = chunks.iter().map(|c| c.body_text.as_str()).collect();
         sections.push(SrkSectionInput {
             kind: SectionKind::BodyChunks,
             flags: 0,
             elem_count: u64::from(num_docs),
-            payload: build_body_chunks(&chunks),
+            payload: build_body_section(&body_refs),
         });
     }
 
@@ -232,7 +423,7 @@ fn cmd_pack_build(args: &[String]) -> Result<(), String> {
             flags,
             num_docs,
             dense_dim,
-            dense_quant: DenseQuant::Binary1b,
+            dense_quant: quant,
             model_id_hash,
             generation_id: gen_id,
             pack_id_hash,
@@ -270,8 +461,9 @@ fn cmd_pack_build(args: &[String]) -> Result<(), String> {
     }
 
     println!(
-        "built {} (gen_id={gen_id}, docs={num_docs}, mode={}, bytes={})",
+        "built {} (gen_id={gen_id}, docs={num_docs}, quant={:?}, fine_sq4={fine_sq4}, mode={}, bytes={})",
         out_path.display(),
+        quant,
         match mode {
             PackMode::EmbedUrlOnly => "embed_url_only",
             PackMode::FullText => "full_text",
@@ -422,6 +614,363 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn mount_bundle_view<'a>(bundle: &'a VerifiedPackBundle) -> Result<PackMount<'a>, String> {
+    let base_view = SrkView::parse_structural(bundle.base_bytes()).map_err(|e| e.to_string())?;
+    let mut delta_views = Vec::with_capacity(bundle.deltas().len());
+    for d in bundle.deltas() {
+        delta_views.push(SrkView::parse_structural(d.as_slice()).map_err(|e| e.to_string())?);
+    }
+    let sidecar = match bundle.tombstone_bytes() {
+        Some(tb) => Some(TombstoneFileView::parse(tb).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    PackMount::new(base_view, delta_views, sidecar).map_err(|e| e.to_string())
+}
+
+fn cmd_search(args: &[String]) -> Result<(), String> {
+    let mut query: Option<String> = None;
+    let mut base_paths: Vec<PathBuf> = Vec::new();
+    let mut delta_paths: Vec<PathBuf> = Vec::new();
+    let mut tombstones_path: Option<PathBuf> = None;
+    let mut top_k: usize = 5;
+    let mut max_per_url: usize = 2;
+    let mut hard_scope: Option<String> = None;
+    let mut preferred_scope: Option<String> = None;
+    let mut use_workspace_hints = false;
+    let mut workspace_dir = PathBuf::from(".");
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--packs" | "--pack" => {
+                let raw = next_val(args, &mut i, "--packs")?;
+                for p in raw.split(',').filter(|s| !s.trim().is_empty()) {
+                    base_paths.push(PathBuf::from(p.trim()));
+                }
+            }
+            "--delta" => delta_paths.push(PathBuf::from(next_val(args, &mut i, "--delta")?)),
+            "--tombstones" => {
+                tombstones_path = Some(PathBuf::from(next_val(args, &mut i, "--tombstones")?))
+            }
+            "--top-k" => {
+                top_k = next_val(args, &mut i, "--top-k")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --top-k integer".to_owned())?;
+            }
+            "--max-per-url" => {
+                max_per_url = next_val(args, &mut i, "--max-per-url")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --max-per-url integer".to_owned())?;
+            }
+            "--scope" => hard_scope = Some(next_val(args, &mut i, "--scope")?.to_owned()),
+            "--prefer-scope" => {
+                preferred_scope = Some(next_val(args, &mut i, "--prefer-scope")?.to_owned())
+            }
+            "--workspace-hints" => use_workspace_hints = true,
+            "--workspace-dir" => {
+                workspace_dir = PathBuf::from(next_val(args, &mut i, "--workspace-dir")?)
+            }
+            "--json" => json_output = true,
+            arg if arg.starts_with('-') => {
+                return Err(format!("unknown option '{arg}' for 'search'"));
+            }
+            q => {
+                if let Some(existing) = &mut query {
+                    existing.push(' ');
+                    existing.push_str(q);
+                } else {
+                    query = Some(q.to_owned());
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let query = query.ok_or_else(|| "missing <query> for 'seark search'".to_owned())?;
+    if base_paths.is_empty() {
+        return Err("missing required --packs <file.srk[,file2.srk]>".to_owned());
+    }
+    if (!delta_paths.is_empty() || tombstones_path.is_some()) && base_paths.len() > 1 {
+        return Err("--delta / --tombstones apply to a single base pack in --packs".to_owned());
+    }
+
+    let mut resolved_hints = None;
+    if use_workspace_hints {
+        let hints = resolve_workspace_hints(&workspace_dir)
+            .map_err(|e| format!("failed to resolve workspace hints: {e}"))?;
+        if preferred_scope.is_none() {
+            preferred_scope.clone_from(&hints.preferred_scope);
+        }
+        resolved_hints = Some(hints);
+    }
+
+    let mut bundles = Vec::with_capacity(base_paths.len());
+    for (idx, bp) in base_paths.iter().enumerate() {
+        let deltas_slice: &[PathBuf] = if idx == 0 { &delta_paths } else { &[] };
+        let tb_ref = if idx == 0 {
+            tombstones_path.as_deref()
+        } else {
+            None
+        };
+        bundles.push(
+            VerifiedPackBundle::open_fast_mount(bp, deltas_slice, tb_ref)
+                .map_err(|e| e.to_string())?,
+        );
+    }
+
+    let mut mounts = Vec::with_capacity(bundles.len());
+    for b in &bundles {
+        mounts.push(mount_bundle_view(b)?);
+    }
+
+    let params = SearchParams {
+        query: query.clone(),
+        top_k,
+        max_per_url,
+        now_epoch_days: current_epoch_days(),
+        hard_scope_tag: hard_scope,
+        preferred_scope_tag: preferred_scope,
+    };
+
+    let resp = search_packs_with_kernels(&mounts, &params, simd_search_kernels())
+        .map_err(|e| e.to_string())?;
+
+    if json_output {
+        print!("{{\"query\":\"{}\",", escape_json(&query));
+        print!(
+            "\"has_identifiers\":{},\"live_candidates\":{},\"l2_fallback\":{},",
+            resp.has_identifiers, resp.live_candidate_count, resp.should_fallback_to_l2
+        );
+        if let Some(ref hints) = resolved_hints {
+            let suggested: Vec<String> = hints
+                .suggested_packs
+                .iter()
+                .map(|s| format!("\"{}\"", escape_json(s)))
+                .collect();
+            print!("\"suggested_packs\":[{}],", suggested.join(","));
+        }
+        print!(
+            "\"timings_us\":{{\"stage1\":{},\"stage2\":{},\"stage3\":{},\"total\":{}}},",
+            resp.timings.stage1_us,
+            resp.timings.stage2_us,
+            resp.timings.stage3_us,
+            resp.timings.total_us
+        );
+        print!("\"hits\":[");
+        for (idx, h) in resp.hits.iter().enumerate() {
+            if idx > 0 {
+                print!(",");
+            }
+            let full_url = if h.meta.anchor.is_empty() {
+                h.meta.url.clone()
+            } else {
+                format!("{}#{}", h.meta.url, h.meta.anchor)
+            };
+            print!(
+                "{{\"rank\":{},\"score_q16\":{},\"dense_q16\":{},\"sparse_q16\":{},\"ident_q16\":{},\"fresh_q16\":{},\"url\":\"{}\",\"title\":\"{}\",\"doc_type\":\"{}\",\"scope_tag\":\"{}\"",
+                idx + 1,
+                h.score_q16.raw(),
+                h.dense_q16.raw(),
+                h.sparse_q16.raw(),
+                h.ident_q16.raw(),
+                h.fresh_q16.raw(),
+                escape_json(&full_url),
+                escape_json(&h.meta.title),
+                escape_json(&h.meta.doc_type),
+                escape_json(&h.meta.scope_tag),
+            );
+            if let Some(ref body) = h.body {
+                print!(",\"body\":\"{}\"", escape_json(body));
+            }
+            print!("}}");
+        }
+        println!("]}}");
+    } else {
+        println!(
+            "QUERY: \"{}\" (ident_mode={}, candidates={}, l2_fallback={}, total={:.3} ms [s1={}us s2={}us s3={}us])",
+            query,
+            resp.has_identifiers,
+            resp.live_candidate_count,
+            resp.should_fallback_to_l2,
+            (resp.timings.total_us as f64) / 1000.0,
+            resp.timings.stage1_us,
+            resp.timings.stage2_us,
+            resp.timings.stage3_us,
+        );
+        if let Some(ref hints) = resolved_hints {
+            println!(
+                "  workspace_hints: suggested_packs={:?}, preferred_scope={:?}, detected_packages={}",
+                hints.suggested_packs,
+                hints.preferred_scope,
+                hints.detected_packages.len()
+            );
+        }
+        for (idx, h) in resp.hits.iter().enumerate() {
+            let full_url = if h.meta.anchor.is_empty() {
+                h.meta.url.clone()
+            } else {
+                format!("{}#{}", h.meta.url, h.meta.anchor)
+            };
+            println!(
+                "  [{}] score={:.4} (q16={} | d={} sp={} id={} fr={}) {} [{}]",
+                idx + 1,
+                (h.score_q16.raw() as f64) / 65_536.0,
+                h.score_q16.raw(),
+                h.dense_q16.raw(),
+                h.sparse_q16.raw(),
+                h.ident_q16.raw(),
+                h.fresh_q16.raw(),
+                h.meta.title,
+                h.meta.doc_type,
+            );
+            println!("      {full_url}");
+            if let Some(ref body) = h.body {
+                let preview: String = body
+                    .lines()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(140)
+                    .collect();
+                println!("      snippet: {preview}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), String> {
+    let mut base_path: Option<PathBuf> = None;
+    let mut delta_paths: Vec<PathBuf> = Vec::new();
+    let mut tombstones_path: Option<PathBuf> = None;
+    let mut iters: usize = 3;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--delta" => delta_paths.push(PathBuf::from(next_val(args, &mut i, "--delta")?)),
+            "--tombstones" => {
+                tombstones_path = Some(PathBuf::from(next_val(args, &mut i, "--tombstones")?))
+            }
+            "--iters" => {
+                iters = next_val(args, &mut i, "--iters")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --iters integer".to_owned())?
+                    .max(1);
+            }
+            "--json" => json_output = true,
+            arg if arg.starts_with('-') => {
+                return Err(format!("unknown option '{arg}' for 'bench'"));
+            }
+            path => {
+                if base_path.is_some() {
+                    return Err("only one base .srk positional argument is allowed".to_owned());
+                }
+                base_path = Some(PathBuf::from(path));
+            }
+        }
+        i += 1;
+    }
+
+    let base_path = base_path.ok_or_else(|| "missing required <base.srk> path".to_owned())?;
+    let bundle =
+        VerifiedPackBundle::open_fast_mount(&base_path, &delta_paths, tombstones_path.as_deref())
+            .map_err(|e| e.to_string())?;
+    let mount = mount_bundle_view(&bundle)?;
+    let mounts = [mount];
+    let kernels = simd_search_kernels();
+    let now_days = current_epoch_days();
+
+    let base_suite = eval_bench::canonical_rust_stdlib_queries();
+    let mut expanded_suite = Vec::with_capacity(base_suite.len() * iters);
+    for _ in 0..iters {
+        expanded_suite.extend_from_slice(&base_suite);
+    }
+
+    // Warm-up single query on OS page cache.
+    let warm_params = SearchParams {
+        query: base_suite[0].query.to_owned(),
+        top_k: 10,
+        max_per_url: 2,
+        now_epoch_days: now_days,
+        hard_scope_tag: None,
+        preferred_scope_tag: None,
+    };
+    let _ = search_packs_with_kernels(&mounts, &warm_params, kernels);
+
+    let metrics = eval_bench::compute_eval_metrics(&expanded_suite, |q| {
+        let params = SearchParams {
+            query: q.to_owned(),
+            top_k: 10,
+            max_per_url: 2,
+            now_epoch_days: now_days,
+            hard_scope_tag: None,
+            preferred_scope_tag: None,
+        };
+        match search_packs_with_kernels(&mounts, &params, kernels) {
+            Ok(resp) => resp
+                .hits
+                .into_iter()
+                .map(|h| {
+                    if h.meta.anchor.is_empty() {
+                        h.meta.url
+                    } else {
+                        format!("{}#{}", h.meta.url, h.meta.anchor)
+                    }
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    });
+
+    let rep = bundle.report();
+    if json_output {
+        println!(
+            "{{\"live_docs\":{},\"mount_verify_ms\":{:.3},\"queries\":{},\"hit_at_1\":{:.4},\"hit_at_3\":{:.4},\"hit_at_5\":{:.4},\"mrr_at_10\":{:.4},\"p50_us\":{},\"p95_us\":{},\"p99_us\":{},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3}}}",
+            rep.live_docs,
+            (rep.elapsed_micros as f64) / 1000.0,
+            metrics.total_queries,
+            metrics.hit_at_1,
+            metrics.hit_at_3,
+            metrics.hit_at_5,
+            metrics.mrr_at_10,
+            metrics.p50_us,
+            metrics.p95_us,
+            metrics.p99_us,
+            metrics.p50_ms,
+            metrics.p95_ms,
+            metrics.p99_ms,
+        );
+    } else {
+        println!(
+            "BENCH OK (live_docs={}, mount_verify={:.3} ms): {}",
+            rep.live_docs,
+            (rep.elapsed_micros as f64) / 1000.0,
+            eval_bench::format_metrics_report(&metrics)
+        );
+    }
+    Ok(())
+}
+
+fn escape_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn next_val<'a>(args: &'a [String], index: &mut usize, flag: &str) -> Result<&'a str, String> {
     *index += 1;
     args.get(*index)
@@ -438,7 +987,19 @@ fn write_file_with_parents(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::write(path, bytes).map_err(|e| format!("write '{}' failed: {e}", path.display()))
 }
 
-fn load_chunks(input_dir: &Path) -> Result<Vec<ChunkRecord>, String> {
+fn split_url_and_anchor(raw_key: &str) -> (String, String) {
+    if let Some((base, frag)) = raw_key.split_once('#') {
+        (base.to_owned(), frag.to_owned())
+    } else {
+        (raw_key.to_owned(), String::new())
+    }
+}
+
+fn load_chunks(
+    input_dir: &Path,
+    default_scope_tag: &str,
+    default_epoch_days: u16,
+) -> Result<Vec<ChunkRecord>, String> {
     let tsv_path = input_dir.join("chunks.tsv");
     if tsv_path.is_file() {
         let raw = fs::read_to_string(&tsv_path)
@@ -452,13 +1013,31 @@ fn load_chunks(input_dir: &Path) -> Result<Vec<ChunkRecord>, String> {
             if cols.len() < 2 {
                 return Err(format!("malformed line in chunks.tsv: '{line}'"));
             }
-            let updated_epoch_days = cols.get(2).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
-            let scope_tag_id = cols.get(3).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+            let (url, anchor) = split_url_and_anchor(cols[0]);
+            let body_text = cols[1].to_owned();
+            let title = body_text
+                .split_whitespace()
+                .next()
+                .unwrap_or(cols[0])
+                .to_owned();
+            let updated_epoch_days = cols
+                .get(2)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(default_epoch_days);
+            let scope_tag = cols
+                .get(3)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| default_scope_tag.to_owned(), ToOwned::to_owned);
             out.push(ChunkRecord {
-                doc_key: cols[0].to_owned(),
-                text: cols[1].to_owned(),
+                url,
+                anchor,
+                title,
+                breadcrumb: String::new(),
+                doc_type: "chunk".to_owned(),
+                scope_tag,
                 updated_epoch_days,
-                scope_tag_id,
+                body_text,
             });
         }
         return Ok(out);
@@ -485,11 +1064,22 @@ fn load_chunks(input_dir: &Path) -> Result<Vec<ChunkRecord>, String> {
             .to_owned();
         let text = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+        let title = text
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or(&doc_key)
+            .trim_start_matches('#')
+            .trim()
+            .to_owned();
         out.push(ChunkRecord {
-            doc_key,
-            text,
-            updated_epoch_days: 0,
-            scope_tag_id: 0,
+            url: format!("https://local.seark.invalid/{doc_key}"),
+            anchor: String::new(),
+            title,
+            breadcrumb: String::new(),
+            doc_type: "doc".to_owned(),
+            scope_tag: default_scope_tag.to_owned(),
+            updated_epoch_days: default_epoch_days,
+            body_text: text,
         });
     }
     Ok(out)
@@ -525,100 +1115,9 @@ fn load_tombstones_txt(path: &Path) -> Result<BTreeMap<u16, BTreeSet<u32>>, Stri
     Ok(map)
 }
 
-fn build_dense_coarse(chunks: &[ChunkRecord], dense_dim: u16) -> Vec<u8> {
-    let byte_len = usize::from(dense_dim) / 8;
-    let mut out = vec![0u8; chunks.len() * byte_len];
-    for (doc_idx, chunk) in chunks.iter().enumerate() {
-        let base = doc_idx * byte_len;
-        let doc_bytes = &mut out[base..base + byte_len];
-        for (i, slot) in doc_bytes.iter_mut().enumerate() {
-            let mut input = Vec::with_capacity(chunk.text.len() + 12);
-            input.extend_from_slice(&(i as u32).to_le_bytes());
-            input.extend_from_slice(&xxh3_64(chunk.doc_key.as_bytes()).to_le_bytes());
-            input.extend_from_slice(chunk.text.as_bytes());
-            *slot = (xxh3_64(&input) & 0xFF) as u8;
-        }
-    }
-    out
-}
-
-fn build_identifier_inverted(chunks: &[ChunkRecord]) -> (u64, Vec<u8>) {
-    let mut postings_map: BTreeMap<u64, BTreeMap<u32, bool>> = BTreeMap::new();
-    for (doc_idx, chunk) in chunks.iter().enumerate() {
-        let doc_id = doc_idx as u32;
-        for ident in extract_query_identifiers(&chunk.text) {
-            for (term, is_exact) in expand_symbol_index_terms(&ident) {
-                let h = xxh3_64(term.as_bytes());
-                let doc_entry = postings_map
-                    .entry(h)
-                    .or_default()
-                    .entry(doc_id)
-                    .or_insert(false);
-                if is_exact {
-                    *doc_entry = true;
-                }
-            }
-        }
-    }
-
-    let mut postings_blob = Vec::new();
-    let mut ident_entries = Vec::with_capacity(postings_map.len());
-    for (hash_u64, doc_hits) in postings_map {
-        let postings_off = postings_blob.len() as u64;
-        let df = doc_hits.len() as u32;
-        for (doc_id, is_exact) in doc_hits {
-            let encoded = (doc_id << 1) | u32::from(is_exact);
-            postings_blob.extend_from_slice(&encoded.to_le_bytes());
-        }
-        ident_entries.push(IdentEntry {
-            hash_u64,
-            postings_off,
-            df,
-        });
-    }
-
-    let elem_count = ident_entries.len() as u64;
-    let index = IdentIndex::from_hashed_entries(&mut ident_entries);
-    let mut index_bytes = index.to_bytes();
-    let index_len = index_bytes.len() as u64;
-
-    let mut payload = Vec::with_capacity(8 + index_bytes.len() + postings_blob.len());
-    payload.extend_from_slice(&index_len.to_le_bytes());
-    payload.append(&mut index_bytes);
-    payload.extend_from_slice(&postings_blob);
-    (elem_count, payload)
-}
-
-fn build_compact_metadata(chunks: &[ChunkRecord]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(chunks.len() * 16);
-    for (doc_idx, chunk) in chunks.iter().enumerate() {
-        let doc_key_hash = xxh3_64(chunk.doc_key.as_bytes());
-        let frame_id = (doc_idx / 64) as u32;
-        let local_idx = (doc_idx % 64) as u32;
-        let frame_id_and_idx = (frame_id << 8) | local_idx;
-        out.extend_from_slice(&doc_key_hash.to_le_bytes());
-        out.extend_from_slice(&chunk.updated_epoch_days.to_le_bytes());
-        out.extend_from_slice(&chunk.scope_tag_id.to_le_bytes());
-        out.extend_from_slice(&frame_id_and_idx.to_le_bytes());
-    }
-    out
-}
-
-fn build_body_chunks(chunks: &[ChunkRecord]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for chunk in chunks {
-        let len = chunk.text.len() as u32;
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(chunk.text.as_bytes());
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use seark_core::srk_format::SrkView;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -632,8 +1131,8 @@ mod tests {
     }
 
     #[test]
-    fn cli_pack_build_modes_and_verify_bundle() {
-        let dir = temp_dir("e2e");
+    fn cli_pack_build_search_and_verify_bundle() {
+        let dir = temp_dir("e2e_m1");
         let base_in = dir.join("base_in");
         let delta_in = dir.join("delta_in");
         fs::create_dir_all(&base_in).expect("base_in");
@@ -641,7 +1140,7 @@ mod tests {
 
         fs::write(
             base_in.join("chunks.tsv"),
-            "https://doc.rust-lang.org/std/vec/struct.Vec.html#method.push\tstd::vec::Vec::push E0597 --locked\t20001\t1\nhttps://doc.rust-lang.org/std/net/struct.Ipv4Addr.html\tstd::net::Ipv4Addr EINVAL\t20002\t2\n",
+            "https://doc.rust-lang.org/std/vec/struct.Vec.html#method.push\tstd::vec::Vec::push Appends an element to the back of a collection E0597 --locked\t20001\trust-std\nhttps://doc.rust-lang.org/std/net/struct.Ipv4Addr.html\tstd::net::Ipv4Addr IPv4 socket address EINVAL\t20002\trust-std\n",
         )
         .expect("write base tsv");
         fs::write(base_in.join("tombstones.txt"), "0\n").expect("write tombstones.txt");
@@ -659,6 +1158,9 @@ mod tests {
             base_embed.to_string_lossy().into(),
             "--mode".into(),
             "embed_url_only".into(),
+            "--quant".into(),
+            "rabitq".into(),
+            "--fine-sq4".into(),
             "--pack-id".into(),
             "rust-std".into(),
             "--dense-dim".into(),
@@ -668,12 +1170,8 @@ mod tests {
         let embed_bytes = fs::read(&base_embed).expect("read embed");
         let embed_view = SrkView::parse(&embed_bytes).expect("parse embed");
         assert!(!embed_view.header().flags.has_body_chunks());
-        assert!(
-            embed_view
-                .section_slice(SectionKind::BodyChunks)
-                .unwrap()
-                .is_none()
-        );
+        assert!(embed_view.header().flags.has_fine_dense());
+        assert_eq!(embed_view.header().dense_quant, DenseQuant::RaBitQ);
 
         let base_full = dir.join("base_full.srk");
         let delta_full = dir.join("delta-0001.srk");
@@ -685,6 +1183,7 @@ mod tests {
             base_full.to_string_lossy().into(),
             "--mode".into(),
             "full_text".into(),
+            "--fine-sq4".into(),
             "--pack-id".into(),
             "rust-std".into(),
         ])
@@ -696,6 +1195,7 @@ mod tests {
             delta_full.to_string_lossy().into(),
             "--mode".into(),
             "full_text".into(),
+            "--fine-sq4".into(),
             "--gen-id".into(),
             "1".into(),
             "--pack-id".into(),
@@ -723,6 +1223,18 @@ mod tests {
             "--json".into(),
         ])
         .expect("verify bundle");
+
+        cmd_search(&[
+            "std::net::Ipv4Addr".into(),
+            "--packs".into(),
+            base_full.to_string_lossy().into(),
+            "--delta".into(),
+            delta_full.to_string_lossy().into(),
+            "--tombstones".into(),
+            tb_bin.to_string_lossy().into(),
+            "--json".into(),
+        ])
+        .expect("search bundle");
 
         let _ = fs::remove_dir_all(&dir);
     }
