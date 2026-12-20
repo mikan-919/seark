@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! P5 DNS-rebinding-resistant SSRF Grounding Fetcher (`ApprovedAddr` + `VerifiedHost`),
-//! RFC 9309 `robots.txt` / `X-Robots-Tag: noindex` compliance, and clean-room HTML
-//! anchor text extractor (`#![forbid(unsafe_code)]`, `std`-only).
+//! Pure-Rust `rustls` TLS transport with explicit IP/SNI separation, RFC 9309 `robots.txt`
+//! / `X-Robots-Tag: noindex` compliance, and clean-room HTML anchor text extractor
+//! (`#![forbid(unsafe_code)]`).
 
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls_pki_types::ServerName;
 use seark_core::mcp_session::{
     SessionApprovedUrl, SessionUrlError, canonicalize_http_url, is_allowed_http_port,
 };
@@ -16,8 +20,10 @@ use seark_core::net_guard::{ApprovedAddr, NetGuardError, VerifiedHost, approve_a
 
 /// Default response body ceiling (4 MiB, `docs/SPEC.md` Section 6.2).
 pub const DEFAULT_MAX_FETCH_BYTES: usize = 4 * 1024 * 1024;
-/// Hard response body ceiling (16 MiB, `docs/SPEC.md` Section 6.2).
+/// Hard response body ceiling for untrusted web page grounding (16 MiB, `docs/SPEC.md` Section 6.2).
 pub const HARD_MAX_FETCH_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum response body size for signed, BLAKE3-pinned `.srk` registry artifacts (512 MiB).
+pub const MAX_REGISTRY_ARTIFACT_BYTES: usize = 512 * 1024 * 1024;
 /// Maximum HTTP redirect hops (`docs/SPEC.md` Section 6.2).
 pub const MAX_REDIRECT_HOPS: usize = 5;
 /// Default extracted grounding character limit (`docs/SPEC.md` Section 7).
@@ -34,7 +40,7 @@ pub enum FetchError {
     Url(SessionUrlError),
     NetGuard(NetGuardError),
     Io(io::Error),
-    HttpsRequiresTlsBackend(String),
+    Tls(String),
     TooManyRedirects(usize),
     MissingRedirectLocation,
     SchemeDowngrade { from: String, to: String },
@@ -52,10 +58,7 @@ impl fmt::Display for FetchError {
             Self::Url(e) => write!(f, "URL validation error: {e}"),
             Self::NetGuard(e) => write!(f, "P5 SSRF guard blocked target: {e}"),
             Self::Io(e) => write!(f, "network I/O error: {e}"),
-            Self::HttpsRequiresTlsBackend(host) => write!(
-                f,
-                "HTTPS live socket transport to '{host}' is disabled in zero-C-dependency std-only mode (P5 DNS guard passed; use local full_text .srk packs or an HTTP mirror)"
-            ),
+            Self::Tls(msg) => write!(f, "TLS handshake / transport error: {msg}"),
             Self::TooManyRedirects(max) => write!(f, "exceeded maximum redirect hops ({max})"),
             Self::MissingRedirectLocation => write!(f, "HTTP redirect missing Location header"),
             Self::SchemeDowngrade { from, to } => {
@@ -269,7 +272,22 @@ pub trait HttpTransport {
     ) -> Result<RawHttpResponse, FetchError>;
 }
 
-/// Zero-dependency `std::net::TcpStream` HTTP/1.1 transport with strict IP/Host separation.
+fn shared_tls_config() -> &'static Arc<ClientConfig> {
+    static TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    TLS_CONFIG.get_or_init(|| {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
+            .with_safe_default_protocol_versions()
+            .expect("Pure-Rust TLS 1.2/1.3 cipher suites valid")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Arc::new(config)
+    })
+}
+
+/// Pure-Rust `TcpStream` + `rustls` HTTP/1.1 transport enforcing strict
+/// IP (`ApprovedAddr`) vs TLS SNI / HTTP `Host` (`VerifiedHost`) separation.
 #[derive(Clone, Copy, Debug)]
 pub struct StdHttpTransport {
     pub connect_timeout: Duration,
@@ -279,8 +297,19 @@ pub struct StdHttpTransport {
 impl Default for StdHttpTransport {
     fn default() -> Self {
         Self {
-            connect_timeout: Duration::from_secs(5),
-            read_timeout: Duration::from_secs(10),
+            connect_timeout: Duration::from_secs(8),
+            read_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+impl StdHttpTransport {
+    /// Returns a transport configured with extended timeouts for multi-megabyte `.srk` downloads.
+    #[must_use]
+    pub const fn for_registry_artifacts() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(10),
+            read_timeout: Duration::from_secs(120),
         }
     }
 }
@@ -294,29 +323,36 @@ impl HttpTransport for StdHttpTransport {
         path_and_query: &str,
         max_bytes: usize,
     ) -> Result<RawHttpResponse, FetchError> {
-        let cap = max_bytes.min(HARD_MAX_FETCH_BYTES);
-        if scheme == "https" {
-            return Err(FetchError::HttpsRequiresTlsBackend(
-                host.as_str().to_owned(),
-            ));
-        }
-
+        let cap = max_bytes.min(MAX_REGISTRY_ARTIFACT_BYTES);
         let mut stream = TcpStream::connect_timeout(&addr.socket_addr(), self.connect_timeout)?;
         stream.set_read_timeout(Some(self.read_timeout))?;
         stream.set_write_timeout(Some(self.connect_timeout))?;
 
-        let host_hdr = if addr.port() == 80 {
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        let host_hdr = if addr.port() == default_port {
             host.as_str().to_owned()
         } else {
             format!("{}:{}", host.as_str(), addr.port())
         };
         let req = format!(
-            "GET {path_and_query} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: {USER_AGENT_HEADER}\r\nAccept: text/html, text/plain, application/xhtml+xml;q=0.9\r\nConnection: close\r\n\r\n"
+            "GET {path_and_query} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: {USER_AGENT_HEADER}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
         );
-        stream.write_all(req.as_bytes())?;
-        stream.flush()?;
 
-        read_raw_http_response(stream, cap)
+        if scheme == "https" {
+            let sni = ServerName::try_from(host.as_str().to_owned()).map_err(|e| {
+                FetchError::Tls(format!("invalid TLS SNI '{}': {e}", host.as_str()))
+            })?;
+            let conn = ClientConnection::new(Arc::clone(shared_tls_config()), sni)
+                .map_err(|e| FetchError::Tls(e.to_string()))?;
+            let mut tls_stream = StreamOwned::new(conn, stream);
+            tls_stream.write_all(req.as_bytes())?;
+            tls_stream.flush()?;
+            read_raw_http_response(tls_stream, cap)
+        } else {
+            stream.write_all(req.as_bytes())?;
+            stream.flush()?;
+            read_raw_http_response(stream, cap)
+        }
     }
 }
 
@@ -326,7 +362,7 @@ pub fn read_raw_http_response<R: Read>(
     stream: R,
     max_body_bytes: usize,
 ) -> Result<RawHttpResponse, FetchError> {
-    let cap = max_body_bytes.min(HARD_MAX_FETCH_BYTES);
+    let cap = max_body_bytes.min(MAX_REGISTRY_ARTIFACT_BYTES);
     let mut reader = BufReader::new(stream);
 
     let mut status_line = String::new();
@@ -911,6 +947,14 @@ impl Default for GroundingFetcher<StdDnsResolver, StdHttpTransport> {
     }
 }
 
+impl GroundingFetcher<StdDnsResolver, StdHttpTransport> {
+    /// Creates a [`GroundingFetcher`] tuned for signed registry and Hugging Face `.srk` downloads.
+    #[must_use]
+    pub fn for_registry() -> Self {
+        Self::new(StdDnsResolver, StdHttpTransport::for_registry_artifacts())
+    }
+}
+
 impl<R: DnsResolver, T: HttpTransport> GroundingFetcher<R, T> {
     #[must_use]
     pub fn new(resolver: R, transport: T) -> Self {
@@ -940,13 +984,23 @@ impl<R: DnsResolver, T: HttpTransport> GroundingFetcher<R, T> {
         self.fetch_url_internal(raw_url, opts)
     }
 
-    /// Fetches raw verified bytes (used by `HttpRegistrySource` for `.srk` / `catalog.toml` mirrors).
+    /// Fetches raw verified bytes up to [`HARD_MAX_FETCH_BYTES`] (16 MiB).
     pub fn fetch_raw_bytes(
         &mut self,
         raw_url: &str,
         max_bytes: usize,
     ) -> Result<Vec<u8>, FetchError> {
-        let cap = max_bytes.min(HARD_MAX_FETCH_BYTES);
+        self.fetch_registry_bytes(raw_url, max_bytes.min(HARD_MAX_FETCH_BYTES))
+    }
+
+    /// Fetches signed/BLAKE3-pinned registry artifacts up to [`MAX_REGISTRY_ARTIFACT_BYTES`] (512 MiB),
+    /// enforcing full P5 DNS SSRF verification and scheme-downgrade protection on every redirect hop.
+    pub fn fetch_registry_bytes(
+        &mut self,
+        raw_url: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, FetchError> {
+        let cap = max_bytes.min(MAX_REGISTRY_ARTIFACT_BYTES);
         let mut current = parse_http_url(raw_url)?;
         for hop in 0..=MAX_REDIRECT_HOPS {
             let vhost = VerifiedHost::try_new(&current.host)?;

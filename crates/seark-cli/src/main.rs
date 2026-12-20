@@ -36,8 +36,9 @@ use seark_core::srk_writer::{SrkBuilder, SrkPackMeta, SrkSectionInput, encode_to
 use seark_core::tombstone::{TombstoneFileBuilder, TombstoneFileView};
 use seark_io::fetcher::{DEFAULT_MAX_CHARS, FetchOptions, GroundingFetcher};
 use seark_io::registry::{
-    HttpRegistrySource, LocalDirRegistrySource, SyncOptions, hex_encode_32, list_store_packs_fast,
-    open_store_pack_fast, sync_registry_packs,
+    DEFAULT_REGISTRY_PUBKEY, DEFAULT_REGISTRY_URL, HttpRegistrySource, LocalDirRegistrySource,
+    SyncOptions, default_store_dir, hex_encode_32, list_remote_registry_packs,
+    list_store_packs_fast, open_store_pack_fast, resolve_registry_location, sync_registry_packs,
 };
 use seark_io::rustdoc_ingest::{RustdocIngestOptions, ingest_rustdoc_html_dir};
 use seark_io::workspace_hints::resolve_workspace_hints;
@@ -149,6 +150,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 ),
             }
         }
+        "registry" => cmd_registry(&args[1..]),
         "sync" => cmd_sync(&args[1..]),
         "fetch" => cmd_fetch(&args[1..]),
         "mcp" => cmd_mcp(&args[1..]),
@@ -165,16 +167,17 @@ fn print_help() {
 seark {VERSION} — Clean-room local-first sparse-dense hybrid search & MCP grounding engine
 
 USAGE:
+    seark registry [list] [--registry <url_or_dir>] [--store <store_dir>] [--pubkey <RWQ...|64hex>] [--allow-unsigned] [--json]
+    seark sync [<pack_id>...] [--pack <id>...] [--registry <url_or_dir>] [--store <store_dir>] [--pubkey <RWQ...|64hex>] [--require-signature] [--allow-unsigned] [--auto-compact] [--json]
+    seark search <query> [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--top-k 5] [--max-per-url 2] [--scope <tag>] [--prefer-scope <tag>] [--workspace-hints [--workspace-dir <dir>]] [--json]
+    seark mcp [--stdio | --http 127.0.0.1:29484] [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--workspace-hints [--workspace-dir <dir>]] [--offline]
+    seark fetch <url> [--anchor <id>] [--max-chars 4000] [--ignore-robots] [--json]
     seark pack build (--input <dir> | --rustdoc-html <dir>) --out <file.srk> [--mode embed_url_only|full_text] [--quant rabitq|binary1b] [--fine-sq4] [--gen-id 0] [--pack-id <name>] [--scope-tag <tag>] [--url-prefix <url>] [--max-files <N>] [--max-chunks <N>] [--dense-dim 512] [--tombstones-out <tombstones.bin>]
     seark pack tombstones --pack-id <name> --seq <u64> --spec <gen:num_docs:id1,id2;...> --out <tombstones.bin>
     seark pack compact <base.srk> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] --out <new_base.srk> [--if-needed] [--no-upsert-dedup] [--json]
     seark pack upsert-tombstones <base.srk> [--delta <delta.srk>...] [--tombstones <prev.bin>] [--seq <u64>] --out <tombstones.bin>
     seark pack sign-catalog --seed-hex <64hex> [--key-id <8chars>] [--comment <text>] --in <catalog.toml> --out <catalog.toml.minisig>
-    seark sync --registry <dir_or_http_url> --store <store_dir> [--pack <id>...] [--pubkey <RWQ...|64hex>] [--require-signature] [--auto-compact] [--json]
-    seark fetch <url> [--anchor <id>] [--max-chars 4000] [--ignore-robots] [--json]
-    seark mcp [--stdio | --http 127.0.0.1:29484] [--packs <p1.srk,...> | --store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--workspace-hints [--workspace-dir <dir>]] [--offline]
     seark verify <base.srk> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--json]
-    seark search <query> (--packs <p1.srk[,p2.srk]> | --store <store_dir>) [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--top-k 5] [--max-per-url 2] [--scope <tag>] [--prefer-scope <tag>] [--workspace-hints [--workspace-dir <dir>]] [--json]
     seark bench <base.srk> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--iters 3] [--json]
 
 OPTIONS:
@@ -724,9 +727,6 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     }
 
     let query = query.ok_or_else(|| "missing <query> for 'seark search'".to_owned())?;
-    if base_paths.is_empty() && store_dir.is_none() {
-        return Err("provide --packs <file.srk[,file2.srk]> or --store <store_dir>".to_owned());
-    }
     if (!delta_paths.is_empty() || tombstones_path.is_some()) && base_paths.len() > 1 {
         return Err("--delta / --tombstones apply to a single base pack in --packs".to_owned());
     }
@@ -741,6 +741,7 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
         resolved_hints = Some(hints);
     }
 
+    let effective_store = store_dir.clone().unwrap_or_else(default_store_dir);
     let mut bundles = Vec::new();
     for (idx, bp) in base_paths.iter().enumerate() {
         let deltas_slice: &[PathBuf] = if idx == 0 { &delta_paths } else { &[] };
@@ -749,19 +750,40 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
         } else {
             None
         };
-        bundles.push(
-            VerifiedPackBundle::open_fast_mount(bp, deltas_slice, tb_ref)
-                .map_err(|e| e.to_string())?,
-        );
+        if bp.is_file() || bp.extension().and_then(|e| e.to_str()) == Some("srk") {
+            bundles.push(
+                VerifiedPackBundle::open_fast_mount(bp, deltas_slice, tb_ref)
+                    .map_err(|e| e.to_string())?,
+            );
+        } else if deltas_slice.is_empty()
+            && tb_ref.is_none()
+            && let Some(pack_id) = bp.to_str()
+        {
+            let mounted = open_store_pack_fast(&effective_store, pack_id).map_err(|e| {
+                format!(
+                    "pack '{pack_id}' not found as file or in store '{}' ({e}); run 'seark sync {pack_id}'",
+                    effective_store.display()
+                )
+            })?;
+            bundles.push(mounted.bundle);
+        } else {
+            bundles.push(
+                VerifiedPackBundle::open_fast_mount(bp, deltas_slice, tb_ref)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
     }
-    if let Some(ref sdir) = store_dir {
-        let store_mounted = load_store_bundles(sdir, resolved_hints.as_ref())?;
+    if base_paths.is_empty() || store_dir.is_some() {
+        let store_mounted = load_store_bundles(&effective_store, resolved_hints.as_ref())?;
         for m in store_mounted {
             bundles.push(m.bundle);
         }
     }
     if bundles.is_empty() {
-        return Err("no active packs found in --store / --packs".to_owned());
+        return Err(format!(
+            "no active packs found in '{}'; run 'seark registry list' or 'seark sync rust-std' first",
+            effective_store.display()
+        ));
     }
 
     let mut mounts = Vec::with_capacity(bundles.len());
@@ -1224,12 +1246,136 @@ fn parse_hex_32(s: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
+fn resolve_effective_pubkey(
+    registry: &str,
+    explicit_pubkey: Option<String>,
+    require_signature: bool,
+    allow_unsigned: bool,
+) -> (Option<String>, bool) {
+    if allow_unsigned {
+        return (None, false);
+    }
+    if explicit_pubkey.is_some() {
+        return (explicit_pubkey, true);
+    }
+    if registry.trim_end_matches('/') == DEFAULT_REGISTRY_URL {
+        return (Some(DEFAULT_REGISTRY_PUBKEY.to_owned()), true);
+    }
+    (None, require_signature)
+}
+
+fn cmd_registry(args: &[String]) -> Result<(), String> {
+    let slice = if args.first().map(String::as_str) == Some("list") {
+        &args[1..]
+    } else {
+        args
+    };
+    let mut registry: Option<String> = None;
+    let mut store_dir: Option<PathBuf> = None;
+    let mut trusted_pubkey: Option<String> = None;
+    let mut require_signature = false;
+    let mut allow_unsigned = false;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < slice.len() {
+        match slice[i].as_str() {
+            "--registry" => registry = Some(next_val(slice, &mut i, "--registry")?.to_owned()),
+            "--store" => store_dir = Some(PathBuf::from(next_val(slice, &mut i, "--store")?)),
+            "--pubkey" => trusted_pubkey = Some(next_val(slice, &mut i, "--pubkey")?.to_owned()),
+            "--require-signature" => require_signature = true,
+            "--allow-unsigned" => allow_unsigned = true,
+            "--json" => json_output = true,
+            other => {
+                return Err(format!(
+                    "unknown option '{other}' for 'registry list' (usage: seark registry [list] [options])"
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let registry = resolve_registry_location(registry.as_deref());
+    let store_dir = store_dir.unwrap_or_else(default_store_dir);
+    let (pubkey, req_sig) =
+        resolve_effective_pubkey(&registry, trusted_pubkey, require_signature, allow_unsigned);
+
+    let (catalog, listings) = if registry.starts_with("http://") || registry.starts_with("https://")
+    {
+        let mut src = HttpRegistrySource::new(&registry);
+        list_remote_registry_packs(&mut src, Some(&store_dir), pubkey.as_deref(), req_sig)
+            .map_err(|e| e.to_string())?
+    } else {
+        let mut src = LocalDirRegistrySource::new(&registry);
+        list_remote_registry_packs(&mut src, Some(&store_dir), pubkey.as_deref(), req_sig)
+            .map_err(|e| e.to_string())?
+    };
+
+    if json_output {
+        print!(
+            "{{\"registry\":\"{}\",\"registry_name\":\"{}\",\"catalog_epoch\":{},\"store\":\"{}\",\"packs\":[",
+            escape_json(&registry),
+            escape_json(&catalog.registry_name),
+            catalog.catalog_epoch,
+            escape_json(&store_dir.to_string_lossy()),
+        );
+        for (idx, item) in listings.iter().enumerate() {
+            if idx > 0 {
+                print!(",");
+            }
+            let local_str = match &item.local_active_rev {
+                Some(r) => format!("\"{}\"", escape_json(r)),
+                None => "null".to_owned(),
+            };
+            print!(
+                "{{\"pack_id\":\"{}\",\"channel\":\"{}\",\"latest_rev\":\"{}\",\"local_active_rev\":{},\"status\":\"{}\",\"description\":\"{}\"}}",
+                escape_json(&item.pack_id),
+                escape_json(&item.channel),
+                escape_json(&item.latest_rev),
+                local_str,
+                item.status,
+                escape_json(&item.description),
+            );
+        }
+        println!("]}}");
+    } else {
+        println!(
+            "REGISTRY {} (name={}, epoch={}, signed={}, store={})",
+            registry,
+            catalog.registry_name,
+            catalog.catalog_epoch,
+            pubkey.is_some(),
+            store_dir.display()
+        );
+        for item in &listings {
+            let rev_short = if item.latest_rev.len() > 12 {
+                &item.latest_rev[..12]
+            } else {
+                item.latest_rev.as_str()
+            };
+            if item.description.is_empty() {
+                println!(
+                    "  - {:<16} [{}] rev={} status={}",
+                    item.pack_id, item.channel, rev_short, item.status
+                );
+            } else {
+                println!(
+                    "  - {:<16} [{}] rev={} status={} — {}",
+                    item.pack_id, item.channel, rev_short, item.status, item.description
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn cmd_sync(args: &[String]) -> Result<(), String> {
     let mut registry: Option<String> = None;
     let mut store_dir: Option<PathBuf> = None;
     let mut requested_packs: Vec<String> = Vec::new();
     let mut trusted_pubkey: Option<String> = None;
     let mut require_signature = false;
+    let mut allow_unsigned = false;
     let mut auto_compact = false;
     let mut json_output = false;
 
@@ -1238,7 +1384,7 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "--registry" => registry = Some(next_val(args, &mut i, "--registry")?.to_owned()),
             "--store" => store_dir = Some(PathBuf::from(next_val(args, &mut i, "--store")?)),
-            "--pack" => {
+            "--pack" | "--packs" => {
                 for p in next_val(args, &mut i, "--pack")?
                     .split(',')
                     .filter(|s| !s.trim().is_empty())
@@ -1248,15 +1394,25 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
             }
             "--pubkey" => trusted_pubkey = Some(next_val(args, &mut i, "--pubkey")?.to_owned()),
             "--require-signature" => require_signature = true,
+            "--allow-unsigned" => allow_unsigned = true,
             "--auto-compact" => auto_compact = true,
             "--json" => json_output = true,
-            other => return Err(format!("unknown option '{other}' for 'sync'")),
+            arg if arg.starts_with('-') => {
+                return Err(format!("unknown option '{arg}' for 'sync'"));
+            }
+            positional_pack => {
+                for p in positional_pack.split(',').filter(|s| !s.trim().is_empty()) {
+                    requested_packs.push(p.trim().to_owned());
+                }
+            }
         }
         i += 1;
     }
 
-    let registry = registry.ok_or_else(|| "missing --registry <dir_or_http_url>".to_owned())?;
-    let store_dir = store_dir.ok_or_else(|| "missing --store <store_dir>".to_owned())?;
+    let registry = resolve_registry_location(registry.as_deref());
+    let store_dir = store_dir.unwrap_or_else(default_store_dir);
+    let (trusted_pubkey, require_signature) =
+        resolve_effective_pubkey(&registry, trusted_pubkey, require_signature, allow_unsigned);
 
     let opts = SyncOptions {
         requested_packs,
@@ -1443,6 +1599,7 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
         None
     };
 
+    let effective_store = store_dir.clone().unwrap_or_else(default_store_dir);
     let mut raw_entries: Vec<(String, Option<String>, VerifiedPackBundle)> = Vec::new();
     for (idx, bp) in base_paths.iter().enumerate() {
         let deltas_slice: &[PathBuf] = if idx == 0 { &delta_paths } else { &[] };
@@ -1451,18 +1608,36 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
         } else {
             None
         };
-        let label = bp
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("pack")
-            .to_owned();
-        let bundle = VerifiedPackBundle::open_fast_mount(bp, deltas_slice, tb_ref)
-            .map_err(|e| e.to_string())?;
-        raw_entries.push((label, None, bundle));
+        if bp.is_file() || bp.extension().and_then(|e| e.to_str()) == Some("srk") {
+            let label = bp
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("pack")
+                .to_owned();
+            let bundle = VerifiedPackBundle::open_fast_mount(bp, deltas_slice, tb_ref)
+                .map_err(|e| e.to_string())?;
+            raw_entries.push((label, None, bundle));
+        } else if deltas_slice.is_empty()
+            && tb_ref.is_none()
+            && let Some(pack_id) = bp.to_str()
+        {
+            let m = open_store_pack_fast(&effective_store, pack_id)
+                .map_err(|e| format!("pack '{pack_id}' not found in store: {e}"))?;
+            raw_entries.push((m.pack_id, Some(m.active_rev.rev), m.bundle));
+        } else {
+            let label = bp
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("pack")
+                .to_owned();
+            let bundle = VerifiedPackBundle::open_fast_mount(bp, deltas_slice, tb_ref)
+                .map_err(|e| e.to_string())?;
+            raw_entries.push((label, None, bundle));
+        }
     }
 
-    if let Some(ref sdir) = store_dir {
-        let store_mounted = load_store_bundles(sdir, workspace_hints.as_ref())?;
+    if base_paths.is_empty() || store_dir.is_some() {
+        let store_mounted = load_store_bundles(&effective_store, workspace_hints.as_ref())?;
         for m in store_mounted {
             raw_entries.push((m.pack_id, Some(m.active_rev.rev), m.bundle));
         }

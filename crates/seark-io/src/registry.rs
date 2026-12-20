@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `seark-registry` (`catalog.toml` + `catalog.toml.minisig` + `packs/<id>.toml`)
-//! parser, Ed25519 signature & monotonic `catalog_epoch` verifier, BLAKE3 artifact
-//! auditor, and privilege-free 3-OS atomic `ACTIVE_REV` store synchronizer
-//! (`#![forbid(unsafe_code)]`, `std`-only).
+//! parser, Ed25519 signature & monotonic `catalog_epoch` verifier, Hugging Face Hub
+//! 40-char `hf_rev` artifact resolver, BLAKE3 auditor, and privilege-free 3-OS atomic
+//! `ACTIVE_REV` store synchronizer (`#![forbid(unsafe_code)]`).
 
+use std::env;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -16,11 +17,91 @@ use seark_core::l1_engine::PackMount;
 use seark_core::srk_format::SrkView;
 use seark_core::tombstone::TombstoneFileView;
 
-use crate::fetcher::{FetchError, GroundingFetcher, HARD_MAX_FETCH_BYTES};
+use crate::fetcher::{
+    FetchError, GroundingFetcher, MAX_REGISTRY_ARTIFACT_BYTES, StdDnsResolver, StdHttpTransport,
+};
 use crate::{
     ACTIVE_REV_FILENAME, ActiveRevRecord, PackIoError, VerifiedPackBundle, read_active_rev,
     set_file_readonly, validate_blake3_hex, validate_rev_slug, write_active_rev_atomic,
 };
+
+/// Official GitHub `seark-registry` raw base URL (`docs/SPEC.md` Section 5.1).
+pub const DEFAULT_REGISTRY_URL: &str =
+    "https://raw.githubusercontent.com/mikan-919/seark-registry/main";
+
+/// Pinned official Minisign/Ed25519 public key for [`DEFAULT_REGISTRY_URL`] (`SEARK001`).
+pub const DEFAULT_REGISTRY_PUBKEY: &str =
+    "RWRTRUFSSzAwMQwjABVPgXqUGx2KUYCNqh+p+YTEOGiDlglkdK/OyGJ4";
+
+/// Default Hugging Face Hub base endpoint for immutable `hf_rev` dataset resolution.
+pub const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
+
+/// Default Hugging Face Hub Dataset repository hosting official `.srk` packs.
+pub const DEFAULT_HF_DATASET_REPO: &str = "mikan-919/seark-packs";
+
+/// Resolves the target registry URL or local directory path (`explicit` > `SEARK_REGISTRY_URL` > [`DEFAULT_REGISTRY_URL`]).
+#[must_use]
+pub fn resolve_registry_location(explicit: Option<&str>) -> String {
+    if let Some(s) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return s.to_owned();
+    }
+    if let Ok(env_val) = env::var("SEARK_REGISTRY_URL") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    DEFAULT_REGISTRY_URL.to_owned()
+}
+
+/// Resolves the 3-OS default local pack store directory (`SEARK_STORE_DIR` > OS user data dir).
+#[must_use]
+pub fn default_store_dir() -> PathBuf {
+    if let Ok(override_dir) = env::var("SEARK_STORE_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if cfg!(windows) {
+        if let Ok(local_app_data) = env::var("LOCALAPPDATA")
+            && !local_app_data.trim().is_empty()
+        {
+            return PathBuf::from(local_app_data).join("seark").join("store");
+        }
+        if let Ok(profile) = env::var("USERPROFILE")
+            && !profile.trim().is_empty()
+        {
+            return PathBuf::from(profile)
+                .join("AppData")
+                .join("Local")
+                .join("seark")
+                .join("store");
+        }
+    }
+    if let Ok(xdg) = env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("seark").join("store");
+    }
+    if let Ok(home) = env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        if cfg!(target_os = "macos") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("seark")
+                .join("store");
+        }
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("seark")
+            .join("store");
+    }
+    PathBuf::from(".seark-store")
+}
 
 /// Errors produced during registry catalog parsing, signature verification, or store sync.
 #[derive(Debug)]
@@ -114,6 +195,7 @@ pub struct CatalogPackRef {
     pub manifest: String,
     pub latest_rev: String,
     pub channel: String,
+    pub description: String,
 }
 
 /// Parsed top-level `catalog.toml` (`docs/SPEC.md` Section 5.1).
@@ -136,6 +218,8 @@ pub struct DeltaArtifactSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackManifest {
     pub pack_id: String,
+    pub hf_repo: Option<String>,
+    pub hf_prefix: Option<String>,
     pub hf_rev: String,
     pub source_license: String,
     pub mode: String,
@@ -153,6 +237,7 @@ struct PendingCatalogPack {
     manifest: Option<String>,
     latest_rev: Option<String>,
     channel: String,
+    description: String,
 }
 
 /// Parses and validates `catalog.toml`.
@@ -176,6 +261,7 @@ pub fn parse_catalog_toml(raw: &str) -> Result<CatalogManifest, RegistrySyncErro
                 manifest: None,
                 latest_rev: None,
                 channel: "stable".to_owned(),
+                description: String::new(),
             });
             continue;
         }
@@ -194,6 +280,7 @@ pub fn parse_catalog_toml(raw: &str) -> Result<CatalogManifest, RegistrySyncErro
                 "manifest" => p.manifest = Some(parse_toml_str(val, line_no + 1)?),
                 "latest_rev" => p.latest_rev = Some(parse_toml_str(val, line_no + 1)?),
                 "channel" => p.channel = parse_toml_str(val, line_no + 1)?,
+                "description" => p.description = parse_toml_str(val, line_no + 1)?,
                 _ => {}
             }
         } else {
@@ -253,12 +340,15 @@ fn finalize_catalog_pack(
         manifest,
         latest_rev,
         channel: pending.channel,
+        description: pending.description,
     })
 }
 
 /// Parses and validates `packs/<pack_id>.toml`.
 pub fn parse_pack_manifest_toml(raw: &str) -> Result<PackManifest, RegistrySyncError> {
     let mut pack_id: Option<String> = None;
+    let mut hf_repo: Option<String> = None;
+    let mut hf_prefix: Option<String> = None;
     let mut hf_rev: Option<String> = None;
     let mut source_license = String::from("MIT OR Apache-2.0");
     let mut mode = String::from("embed_url_only");
@@ -309,6 +399,8 @@ pub fn parse_pack_manifest_toml(raw: &str) -> Result<PackManifest, RegistrySyncE
         } else {
             match key {
                 "pack_id" => pack_id = Some(parse_toml_str(val, line_no + 1)?),
+                "hf_repo" => hf_repo = Some(parse_toml_str(val, line_no + 1)?),
+                "hf_prefix" => hf_prefix = Some(parse_toml_str(val, line_no + 1)?),
                 "hf_rev" => hf_rev = Some(parse_toml_str(val, line_no + 1)?),
                 "source_license" => source_license = parse_toml_str(val, line_no + 1)?,
                 "mode" => mode = parse_toml_str(val, line_no + 1)?,
@@ -339,6 +431,18 @@ pub fn parse_pack_manifest_toml(raw: &str) -> Result<PackManifest, RegistrySyncE
     })?;
     validate_rev_slug(&hf_rev)
         .map_err(|e| RegistrySyncError::ManifestParse(format!("invalid hf_rev: {e}")))?;
+
+    if let Some(ref repo) = hf_repo {
+        validate_hf_repo_id(repo)?;
+        if !is_40_char_hex_commit(&hf_rev) {
+            return Err(RegistrySyncError::ManifestParse(format!(
+                "hf_rev '{hf_rev}' must be a 40-character hexadecimal Git commit SHA when hf_repo is specified"
+            )));
+        }
+    }
+    if let Some(ref prefix) = hf_prefix {
+        validate_safe_rel_prefix(prefix)?;
+    }
 
     validate_safe_filename(&base_file)?;
     let base_blake3 = base_blake3.ok_or_else(|| {
@@ -378,6 +482,8 @@ pub fn parse_pack_manifest_toml(raw: &str) -> Result<PackManifest, RegistrySyncE
 
     Ok(PackManifest {
         pack_id,
+        hf_repo,
+        hf_prefix,
         hf_rev,
         source_license,
         mode,
@@ -389,6 +495,82 @@ pub fn parse_pack_manifest_toml(raw: &str) -> Result<PackManifest, RegistrySyncE
         ecosystem_bindings,
         deltas,
     })
+}
+
+/// Returns `true` iff `s` is a 40-character ASCII hexadecimal Git commit hash (`docs/SPEC.md` 5.1).
+#[must_use]
+pub fn is_40_char_hex_commit(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_hf_repo_id(repo: &str) -> Result<(), RegistrySyncError> {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return Err(RegistrySyncError::ManifestParse(format!(
+            "invalid hf_repo '{repo}': expected '<owner>/<dataset>'"
+        )));
+    };
+    let valid_seg = |seg: &str| {
+        !seg.is_empty()
+            && !seg.contains("..")
+            && !seg.starts_with('.')
+            && !seg.ends_with('.')
+            && !seg.contains('/')
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    };
+    if !valid_seg(owner) || !valid_seg(name) {
+        return Err(RegistrySyncError::ManifestParse(format!(
+            "unsafe or malformed hf_repo '{repo}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_safe_rel_prefix(prefix: &str) -> Result<(), RegistrySyncError> {
+    if prefix.is_empty() {
+        return Ok(());
+    }
+    if prefix.contains("..")
+        || prefix.starts_with('/')
+        || prefix.ends_with('/')
+        || prefix.contains('\\')
+    {
+        return Err(RegistrySyncError::ManifestParse(format!(
+            "unsafe hf_prefix '{prefix}'"
+        )));
+    }
+    for seg in prefix.split('/') {
+        if seg.is_empty()
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return Err(RegistrySyncError::ManifestParse(format!(
+                "unsafe hf_prefix segment in '{prefix}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Builds an immutable Hugging Face Hub Dataset `resolve/<40-char-hf_rev>` download URL.
+#[must_use]
+pub fn resolve_hf_artifact_url(
+    hf_endpoint: &str,
+    hf_repo: &str,
+    hf_rev: &str,
+    hf_prefix: Option<&str>,
+    pack_id: &str,
+    file_name: &str,
+) -> String {
+    let base = hf_endpoint.trim_end_matches('/');
+    let prefix = hf_prefix.unwrap_or(pack_id).trim_matches('/');
+    if prefix.is_empty() {
+        format!("{base}/datasets/{hf_repo}/resolve/{hf_rev}/{file_name}")
+    } else {
+        format!("{base}/datasets/{hf_repo}/resolve/{hf_rev}/{prefix}/{file_name}")
+    }
 }
 
 fn finalize_delta_spec(
@@ -502,8 +684,7 @@ pub trait RegistrySource {
     fn fetch_pack_manifest(&mut self, manifest_rel: &str) -> Result<String, RegistrySyncError>;
     fn fetch_artifact(
         &mut self,
-        pack_id: &str,
-        hf_rev: &str,
+        manifest: &PackManifest,
         file_name: &str,
     ) -> Result<Vec<u8>, RegistrySyncError>;
 }
@@ -540,10 +721,11 @@ impl RegistrySource for LocalDirRegistrySource {
 
     fn fetch_artifact(
         &mut self,
-        pack_id: &str,
-        hf_rev: &str,
+        manifest: &PackManifest,
         file_name: &str,
     ) -> Result<Vec<u8>, RegistrySyncError> {
+        let pack_id = &manifest.pack_id;
+        let hf_rev = &manifest.hf_rev;
         let rev_scoped = self
             .root
             .join("blobs")
@@ -561,31 +743,45 @@ impl RegistrySource for LocalDirRegistrySource {
     }
 }
 
-/// HTTP mirror registry source backed by P5 SSRF-guarded [`GroundingFetcher`].
+/// HTTPS / HTTP registry source backed by Pure-Rust `rustls` + P5 SSRF-guarded [`GroundingFetcher`].
+/// Fetches `catalog.toml` + `packs/<id>.toml` from `seark-registry` and resolves `.srk`
+/// artifacts from Hugging Face Hub (`datasets/<hf_repo>/resolve/<40-char-hf_rev>/...`).
 pub struct HttpRegistrySource {
     base_url: String,
-    fetcher: GroundingFetcher,
+    hf_endpoint: String,
+    fetcher: GroundingFetcher<StdDnsResolver, StdHttpTransport>,
 }
 
 impl HttpRegistrySource {
     #[must_use]
     pub fn new(base_url: &str) -> Self {
+        let hf_endpoint = env::var("SEARK_HF_ENDPOINT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_HF_ENDPOINT.to_owned());
         Self {
             base_url: base_url.trim_end_matches('/').to_owned(),
-            fetcher: GroundingFetcher::default(),
+            hf_endpoint: hf_endpoint.trim_end_matches('/').to_owned(),
+            fetcher: GroundingFetcher::for_registry(),
         }
+    }
+
+    #[must_use]
+    pub fn with_hf_endpoint(mut self, hf_endpoint: &str) -> Self {
+        self.hf_endpoint = hf_endpoint.trim_end_matches('/').to_owned();
+        self
     }
 }
 
 impl RegistrySource for HttpRegistrySource {
     fn fetch_catalog(&mut self) -> Result<Vec<u8>, RegistrySyncError> {
         let url = format!("{}/catalog.toml", self.base_url);
-        Ok(self.fetcher.fetch_raw_bytes(&url, 1024 * 1024)?)
+        Ok(self.fetcher.fetch_registry_bytes(&url, 1024 * 1024)?)
     }
 
     fn fetch_catalog_minisig(&mut self) -> Result<Option<String>, RegistrySyncError> {
         let url = format!("{}/catalog.toml.minisig", self.base_url);
-        match self.fetcher.fetch_raw_bytes(&url, 16 * 1024) {
+        match self.fetcher.fetch_registry_bytes(&url, 16 * 1024) {
             Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
             Err(FetchError::HttpStatus(404)) => Ok(None),
             Err(e) => Err(RegistrySyncError::Fetch(e)),
@@ -594,19 +790,108 @@ impl RegistrySource for HttpRegistrySource {
 
     fn fetch_pack_manifest(&mut self, manifest_rel: &str) -> Result<String, RegistrySyncError> {
         let url = format!("{}/{}", self.base_url, manifest_rel.trim_start_matches('/'));
-        let bytes = self.fetcher.fetch_raw_bytes(&url, 1024 * 1024)?;
+        let bytes = self.fetcher.fetch_registry_bytes(&url, 1024 * 1024)?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     fn fetch_artifact(
         &mut self,
-        pack_id: &str,
-        hf_rev: &str,
+        manifest: &PackManifest,
         file_name: &str,
     ) -> Result<Vec<u8>, RegistrySyncError> {
-        let url = format!("{}/blobs/{pack_id}/{hf_rev}/{file_name}", self.base_url);
-        Ok(self.fetcher.fetch_raw_bytes(&url, HARD_MAX_FETCH_BYTES)?)
+        let effective_hf_repo = manifest.hf_repo.as_deref().or({
+            if self.base_url == DEFAULT_REGISTRY_URL {
+                Some(DEFAULT_HF_DATASET_REPO)
+            } else {
+                None
+            }
+        });
+        let url = if let Some(hf_repo) = effective_hf_repo {
+            if !is_40_char_hex_commit(&manifest.hf_rev) {
+                return Err(RegistrySyncError::ManifestParse(format!(
+                    "hf_rev '{}' must be a 40-char hex commit SHA for Hugging Face Hub resolution",
+                    manifest.hf_rev
+                )));
+            }
+            resolve_hf_artifact_url(
+                &self.hf_endpoint,
+                hf_repo,
+                &manifest.hf_rev,
+                manifest.hf_prefix.as_deref(),
+                &manifest.pack_id,
+                file_name,
+            )
+        } else {
+            format!(
+                "{}/blobs/{}/{}/{}",
+                self.base_url, manifest.pack_id, manifest.hf_rev, file_name
+            )
+        };
+        Ok(self
+            .fetcher
+            .fetch_registry_bytes(&url, MAX_REGISTRY_ARTIFACT_BYTES)?)
     }
+}
+
+/// Summary entry returned by [`list_remote_registry_packs`] for `seark registry list`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemotePackListing {
+    pub pack_id: String,
+    pub channel: String,
+    pub latest_rev: String,
+    pub local_active_rev: Option<String>,
+    pub status: &'static str,
+    pub description: String,
+}
+
+/// Fetches and cryptographically verifies `catalog.toml` from `source`, comparing available
+/// remote packs against the optional local `store_dir`.
+pub fn list_remote_registry_packs<S: RegistrySource>(
+    source: &mut S,
+    store_dir: Option<&Path>,
+    trusted_pubkey: Option<&str>,
+    require_signature: bool,
+) -> Result<(CatalogManifest, Vec<RemotePackListing>), RegistrySyncError> {
+    let catalog_bytes = source.fetch_catalog()?;
+    if let Some(pubkey) = trusted_pubkey {
+        let minisig = source
+            .fetch_catalog_minisig()?
+            .ok_or(RegistrySyncError::SignatureRequired)?;
+        verify_minisign_str(pubkey, &catalog_bytes, &minisig)?;
+    } else if require_signature {
+        return Err(RegistrySyncError::SignatureRequired);
+    }
+
+    let catalog_str = String::from_utf8(catalog_bytes)
+        .map_err(|_| RegistrySyncError::ManifestParse("catalog.toml is not UTF-8".to_owned()))?;
+    let catalog = parse_catalog_toml(&catalog_str)?;
+
+    let mut listings = Vec::with_capacity(catalog.packs.len());
+    for p in &catalog.packs {
+        let local_rev = store_dir.and_then(|sdir| {
+            let root = sdir.join(&p.id);
+            read_active_rev(&root).ok().map(|r| r.rev)
+        });
+        let status = match (&local_rev, p.latest_rev.as_str()) {
+            (None, _) => "not_installed",
+            (Some(loc), lat)
+                if !lat.is_empty() && (loc == lat || loc == &format!("{lat}-compacted")) =>
+            {
+                "up_to_date"
+            }
+            (Some(_), "") => "installed",
+            (Some(_), _) => "update_available",
+        };
+        listings.push(RemotePackListing {
+            pack_id: p.id.clone(),
+            channel: p.channel.clone(),
+            latest_rev: p.latest_rev.clone(),
+            local_active_rev: local_rev,
+            status,
+            description: p.description.clone(),
+        });
+    }
+    Ok((catalog, listings))
 }
 
 // ============================================================================
@@ -724,13 +1009,12 @@ pub fn sync_registry_packs<S: RegistrySource>(
         }
 
         // Fetch and cryptographically verify every artifact against manifest BLAKE3 digests.
-        let mut base_bytes =
-            source.fetch_artifact(&manifest.pack_id, &manifest.hf_rev, &manifest.base_file)?;
+        let mut base_bytes = source.fetch_artifact(&manifest, &manifest.base_file)?;
         verify_artifact_blake3(&manifest.base_file, &base_bytes, &manifest.base_blake3)?;
 
         let mut delta_blobs = Vec::with_capacity(manifest.deltas.len());
         for d in &manifest.deltas {
-            let d_bytes = source.fetch_artifact(&manifest.pack_id, &manifest.hf_rev, &d.file)?;
+            let d_bytes = source.fetch_artifact(&manifest, &d.file)?;
             verify_artifact_blake3(&d.file, &d_bytes, &d.blake3)?;
             delta_blobs.push((d.gen_id, d_bytes));
         }
@@ -739,7 +1023,7 @@ pub fn sync_registry_packs<S: RegistrySource>(
         if let (Some(tf), Some(tb_expected)) =
             (&manifest.tombstones_file, &manifest.tombstones_blake3)
         {
-            let tb_bytes = source.fetch_artifact(&manifest.pack_id, &manifest.hf_rev, tf)?;
+            let tb_bytes = source.fetch_artifact(&manifest, tf)?;
             verify_artifact_blake3(tf, &tb_bytes, tb_expected)?;
             tb_blob = Some(tb_bytes);
         }
@@ -1228,5 +1512,43 @@ mod tests {
 
         clear_readonly_tree(&root);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn huggingface_manifest_validation_and_remote_listing() {
+        let valid_sha = "349853ee1958784c1ed317e9224fbd44afa6a14c";
+        let b3 = "712e73b4b33aa60d1392596c764b3885f97a8da1ab484e97536450c5c5cc118b";
+        let raw = format!(
+            "pack_id = \"rust-std\"\n\
+             hf_repo = \"mikan-919/seark-packs\"\n\
+             hf_prefix = \"rust-std\"\n\
+             hf_rev = \"{valid_sha}\"\n\
+             mode = \"full_text\"\n\
+             base_file = \"base.srk\"\n\
+             base_blake3 = \"{b3}\"\n"
+        );
+        let parsed = parse_pack_manifest_toml(&raw).unwrap();
+        assert_eq!(parsed.hf_repo.as_deref(), Some("mikan-919/seark-packs"));
+        assert_eq!(
+            resolve_hf_artifact_url(
+                DEFAULT_HF_ENDPOINT,
+                "mikan-919/seark-packs",
+                &parsed.hf_rev,
+                parsed.hf_prefix.as_deref(),
+                &parsed.pack_id,
+                &parsed.base_file,
+            ),
+            format!(
+                "https://huggingface.co/datasets/mikan-919/seark-packs/resolve/{valid_sha}/rust-std/base.srk"
+            )
+        );
+
+        // Non-40-char branch name with hf_repo MUST be rejected!
+        let bad_branch = raw.replace(valid_sha, "main");
+        assert!(parse_pack_manifest_toml(&bad_branch).is_err());
+
+        // Path traversal in hf_repo MUST be rejected!
+        let bad_repo = raw.replace("mikan-919/seark-packs", "mikan-919/../evil");
+        assert!(parse_pack_manifest_toml(&bad_repo).is_err());
     }
 }

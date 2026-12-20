@@ -1,9 +1,9 @@
-# seark クリーンルーム設計仕様書（v0.2 Draft — Rust 2024 Cross-Platform Edition）
+# seark クリーンルーム設計仕様書（v0.2 — Rust 2024 Cross-Platform Edition）
 
 - **対象実装言語**: Rust（Edition 2024、コア・ネットワーク・MCP クレート `#![forbid(unsafe_code)]`）＋ Kani Rust Verifier（有界モデル検査）
 - **対応プラットフォーム**: Linux（`x86_64` / `aarch64`、glibc & musl）、macOS（Apple Silicon `aarch64` / `x86_64`）、Windows（`x86_64` / `aarch64` MSVC）— C/OpenSSL 依存ゼロの単一静的バイナリ配布
 - **ライセンス**: `MIT OR Apache-2.0`（完全クリーンルーム設計）
-- **最終更新**: 2026-12-20（v0.2: Rust 2024 3-OS 構成・64B境界検証・Q0.16固定小数点融合・汎用 `scope_tag_id` / 任意 Lockfile ヒント層・SNI分離SSRF境界・Kani P1〜P6証明を確定）
+- **最終更新**: 2026-12-20（v0.2 Milestone 0〜3 実装完了: 3-OS 構成・64B境界検証・Q0.16固定小数点融合・ロスレス `.srk` コンパクション・`seark-registry` + Hugging Face Hub 40文字 `hf_rev` 直結同期・Pure-Rust `rustls` SNI分離SSRF境界・Kani P1〜P6 全11証明完了）
 
 ## 1. プロジェクト概要とクリーンルーム原則
 
@@ -35,7 +35,7 @@ Rust 2024 の型安全性・モジュール可視性による証明証人（Newt
 | `seark-core`（Verified Core） | `#![forbid(unsafe_code)]` + Kani 証明 | `.srk` 構造検証・スライス境界検査（P1）、世代付き Tombstone 除外（P2）、3チャンネル検索・Block-Max WAND（P3）、Q0.16 固定小数点スコア融合・汎用 `scope_tag_id` フィルタ（P4）、公開ユニキャスト IP 判定（P5）、MCP セッション URL 許可集合（P6）、スカラー参照カーネル |
 | `seark-simd`（Compute Leaf） | 最小限の `std::arch` のみ（任意 feature） | `x86_64`（AVX2 / AVX-512 `VPOPCNTDQ`・`pshufb` LUT）および `aarch64`（NEON `vcntq_u8`・`vqtbl1q_u8` LUT）による RaBitQ / SQ4 ADC と INT8 GEMV。`--no-default-features` 時は `seark-core` の 100% safe 実装へ自動フォールバック |
 | `seark-mmap`（OS Mapping Leaf） | OS API 最小ラッパのみ（任意 feature） | Unix `mmap(PROT_READ, MAP_PRIVATE)` / Windows `CreateFileMappingW(PAGE_READONLY)` + `MapViewOfFile(FILE_MAP_COPY)`。`mmap` 無効時は 64B 整列ヒープ読み込み `AlignedBuf` へ安全にフォールバック |
-| `seark-io` / `seark-cli`（System Shell） | `#![forbid(unsafe_code)]` | Pure-Rust Zstd 展開（`ruzstd`）、BLAKE3 / CRC32C / Ed25519 検証、DNS 解決 ＋ IP直結 TCP ＋ `rustls` SNI 分離 HTTPS クライアント、3-OS アトミック同期、stdio / HTTP MCP サーバー、任意の Workspace / Lockfile スコープヒント解決 |
+| `seark-io` / `seark-cli`（System Shell） | `#![forbid(unsafe_code)]` | 自前 LZ77 Seekable フレーム展開、BLAKE3 / CRC32C / RFC 8032 Ed25519 (Minisign) 検証、DNS 解決 ＋ IP直結 TCP (`ApprovedAddr`) ＋ Pure-Rust `rustls` (`rustls-rustcrypto` + `webpki-roots`) SNI 分離 HTTPS クライアント、Hugging Face Hub 40文字 `hf_rev` 直結 3-OS アトミック同期、stdio / HTTP MCP サーバー、任意の Workspace / Lockfile スコープヒント解決 |
 
 ### 2.1 2階層検索モデル（L1 / L2）
 
@@ -144,10 +144,10 @@ Section Directory 自身（`[section_dir_off .. section_dir_off + 32 * section_c
 
 ## 5. 配布プロトコルと 3-OS アトミック同期仕様
 
-### 5.1 GitHub レジストリ（`seark-registry`）
+### 5.1 GitHub レジストリ（`mikan-919/seark-registry`）と Hugging Face Hub（`mikan-919/seark-packs`）
 
-- `catalog.toml` ＋ `catalog.toml.minisig`（Ed25519 署名、単調増加 `catalog_epoch: u64`）。
-- `packs/<pack_id>.toml`: 40 文字フルコミットハッシュ `hf_rev`、BLAKE3 ダイジェスト、`source_license`、`mode`、`scope_tags`、`ecosystem_bindings`。
+- `catalog.toml` ＋ `catalog.toml.minisig`（Ed25519 Minisign 署名、既定公開鍵 `SEARK001` ピン留め、単調増加 `catalog_epoch: u64`）。
+- `packs/<pack_id>.toml`: `hf_repo`（例：`mikan-919/seark-packs`）、`hf_prefix`、40 文字フルコミットハッシュ `hf_rev`（`https://huggingface.co/datasets/<hf_repo>/resolve/<hf_rev>/<hf_prefix>/<file>` に直結解決）、32B BLAKE3 ダイジェスト、`source_license`、`mode`、`scope_tags`、`ecosystem_bindings`。
 
 ### 5.2 Windows / macOS / Linux 共通の特権不要アトミック切替
 
@@ -167,12 +167,15 @@ POSIX シンボリックリンクに依存せず、`ACTIVE_REV.tmp` への書き
 
 ## 7. インターフェース仕様（CLI / HTTP / MCP）
 
-- `seark sync [--pack <id>...]`
-- `seark search <query> [--packs <id,...>] [--scope <tag>] [--workspace-hints] [--top-k 5] [--json]`
+- `seark registry [list]`
+- `seark sync [<pack_id>...] [--pack <id>...] [--auto-compact]`
+- `seark search <query> [--packs <id_or_file,...>] [--scope <tag>] [--workspace-hints] [--top-k 5] [--json]`
 - `seark fetch <url> [--anchor <id>] [--max-chars 4000]`
-- `seark pack build --input <dir> --out <file.srk> [--mode embed_url_only|full_text] [--gen-id 0]`
+- `seark pack build (--input <dir> | --rustdoc-html <dir>) --out <file.srk> [--mode embed_url_only|full_text] [--gen-id 0]`
+- `seark pack compact <base.srk> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] --out <new_base.srk> [--if-needed]`
+- `seark pack sign-catalog --seed-hex <64hex> [--key-id <8chars>] --in <catalog.toml> --out <catalog.toml.minisig>`
 - `seark verify <file.srk> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--json]`
-- `seark mcp [--stdio | --http 127.0.0.1:29484] [--workspace-hints]`（`search`, `read_page` [P6 `SessionApprovedUrl` 必須], `pack_status`）
+- `seark mcp [--stdio | --http 127.0.0.1:29484] [--workspace-hints]`（`seark_search`, `seark_read_chunk`, `seark_read_page` [P6 `SessionApprovedUrl` 必須], `seark_pack_status`）
 
 ## 8. Rust 型安全性＋Kani 形式検証設計（P1〜P6）
 
@@ -187,8 +190,8 @@ POSIX シンボリックリンクに依存せず、`ACTIVE_REV.tmp` への書き
 
 ## 9. 段階的実装ロードマップ
 
-- **Milestone 0**: 形式検証済み `.srk` v1 パーサ/ビルダ・`tombstones.bin` オーバーレイ・P1〜P6 検証コア・`seark-mmap` / `seark-simd` / `seark-io` / `seark-cli`（`pack build` & `verify` < 10 ms）
-- **Milestone 1**: L1 3チャンネル検索エンジン統合 & マルチアーキ SIMD 実測
-- **Milestone 2**: `seark-registry` + Hugging Face Hub 固定 `hf_rev` 配布 & `ACTIVE_REV` アトミック同期（`seark sync`）
-- **Milestone 3**: SSRF 証明付き Fetcher & デュアルトランスポート MCP サーバー（`seark mcp`）
-- **Milestone 4**: 軽量 INT8 Query Encoder 内蔵 & 任意 L2 外部検索 API フォールバック
+- **Milestone 0 (完了)**: 形式検証済み `.srk` v1 パーサ/ビルダ・`tombstones.bin` オーバーレイ・P1〜P6 検証コア・`seark-mmap` / `seark-simd` / `seark-io` / `seark-cli`（`pack build` & `verify` < 10 ms）
+- **Milestone 1 (完了)**: L1 3チャンネル検索エンジン統合 & マルチアーキ SIMD 実測（Rust `std` ~63.4k チャンク Hit@5 92.86%、p95 4.55 ms）
+- **Milestone 2 (完了)**: `seark-registry` + Hugging Face Hub 固定 40文字 `hf_rev` 直結配布・ロスレス `.srk` コンパクション & `ACTIVE_REV` アトミック同期（`seark registry list` / `seark sync`）
+- **Milestone 3 (完了)**: Pure-Rust `rustls` SNI 分離 SSRF 証明付き Fetcher & デュアルトランスポート MCP サーバー（`seark mcp`）
+- **Milestone 4 (将来拡張)**: 軽量ニューラル INT8 Query Encoder 内蔵 & 任意 L2 外部検索 API フォールバック

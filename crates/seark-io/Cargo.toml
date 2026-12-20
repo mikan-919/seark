@@ -15,5 +15,9 @@ default = ["os-mmap"]
 os-mmap = ["seark-mmap/os-mmap"]
 
 [dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-pki-types = "1"
+rustls-rustcrypto = "0.0.2-alpha"
 seark-core = { path = "../seark-core" }
 seark-mmap = { path = "../seark-mmap", default-features = false }
+webpki-roots = "1"

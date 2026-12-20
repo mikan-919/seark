@@ -4,56 +4,100 @@ Clean-room, local-first (L1) sparse-dense hybrid search & MCP grounding engine w
 
 `seark` queries signed, 64-byte-aligned zero-copy binary index packs (`.srk`) locally via read-only Copy-on-Write mappings without scraping external search engine HTML SERPs, and serves grounded chunks or P5/P6-verified pages through an embedded dual-transport (`--stdio` / `--http`) MCP server.
 
+- **Official Signed Pack Registry**: [`mikan-919/seark-registry`](https://github.com/mikan-919/seark-registry) (Ed25519 Minisign `catalog.toml.minisig`, pinned public key `SEARK001`)
+- **Official `.srk` Artifact Store**: [`huggingface.co/datasets/mikan-919/seark-packs`](https://huggingface.co/datasets/mikan-919/seark-packs) (immutable 40-char Git commit `hf_rev` + 32-byte BLAKE3 verification)
+
+## Quick Start (Remote Registry Direct Sync)
+
+```bash
+# 1. Discover remotely available packs in seark-registry
+seark registry list
+
+# 2. Fetch, Ed25519-verify, and BLAKE3-audit packs from Hugging Face Hub into your local store
+seark sync rust-std
+seark sync seark
+
+# 3. Run 3-channel L1 hybrid search (Dense RaBitQ/SQ4 + Sparse BMW + Identifier exact/suffix)
+seark search "std::vec::Vec::retain"
+seark search "thread-safe reference-counting pointer shared ownership" --packs rust-std
+
+# 4. Fetch & extract a grounded external HTML section over Pure-Rust rustls + P5 SSRF guard
+seark fetch "https://doc.rust-lang.org/std/vec/struct.Vec.html#method.push" --max-chars 800
+
+# 5. Launch embedded MCP server (--stdio or --http 127.0.0.1:29484) enforcing P2 & P6 witnesses
+seark mcp --stdio --workspace-hints
+```
+
+## MCP Client Configuration (Claude Code / Codex / Desktop)
+
+```json
+{
+  "mcpServers": {
+    "seark": {
+      "command": "seark",
+      "args": ["mcp", "--stdio", "--workspace-hints"]
+    }
+  }
+}
+```
+
+Exposed MCP tools:
+- `seark_search`: 3-channel L1 hybrid search across mounted `.srk` packs; registers returned canonical URLs in the session's P6 LRU allowlist.
+- `seark_read_chunk`: Offline P2-verified chunk retrieval by `(pack_id_hash, gen_id, local_doc_id)`.
+- `seark_read_page`: P6 `SessionApprovedUrl`-gated grounding reader; serves `full_text` `.srk` chunks offline in `< 1 ms` (`verified_local_pack`) or falls back to P5 SSRF-guarded HTTPS fetching (`untrusted_external`).
+- `seark_pack_status`: Reports active mounted packs, revisions, document counts, and compaction status.
+
 ## Architecture & TCB Separation
 
 | Crate | `unsafe` Policy | Role |
 | :--- | :--- | :--- |
-| `seark-core` | `#![forbid(unsafe_code)]` + Kani P1–P6 | `.srk` v1 parser & 64B-aligned builder (P1), `tombstones.bin` overlay & `LiveDocRef` witness (P2), Block-Max WAND & zero-copy Sections 4/5/6/7 codecs (P3), Q0.16 fixed-point 3-channel score fusion & `scope_tag_id` filter (P4), strict global-unicast IPv4/IPv6 SSRF guard `ApprovedAddr` & `VerifiedHost` (P5), MCP `SessionApprovedUrl` witness (P6), lossless `.srk` multi-generation compaction, pure-Rust BLAKE3 / CRC32C / XXH3_64 / SHA-512 / RFC 8032 Ed25519 & Minisign, IEEE 754 `f16` RNE, RaBitQ 4-bit LUT ADC & SQ4 fine quantization |
+| `seark-core` | `#![forbid(unsafe_code)]` + Kani P1–P6 (`std`-only) | `.srk` v1 parser & 64B-aligned builder (P1), `tombstones.bin` overlay & `LiveDocRef` witness (P2), Block-Max WAND & zero-copy Sections 4/5/6/7 codecs (P3), Q0.16 fixed-point 3-channel score fusion & `scope_tag_id` filter (P4), strict global-unicast IPv4/IPv6 SSRF guard `ApprovedAddr` & `VerifiedHost` (P5), MCP `SessionApprovedUrl` witness (P6), lossless `.srk` multi-generation compaction, pure-Rust BLAKE3 / CRC32C / XXH3_64 / SHA-512 / RFC 8032 Ed25519 & Minisign, IEEE 754 `f16` RNE, RaBitQ 4-bit LUT ADC & SQ4 fine quantization |
 | `seark-mmap` | Minimal OS FFI (`os-mmap` feature) | Unix `mmap(PROT_READ, MAP_PRIVATE)` and Windows `CreateFileMappingW(PAGE_READONLY)` + `MapViewOfFile(FILE_MAP_COPY)`; `--no-default-features` compiles under `#![forbid(unsafe_code)]` using 64B-aligned `AlignedBuf` |
 | `seark-simd` | Minimal `std::arch` (`simd` feature) | Runtime-dispatched `x86_64` (AVX2 `_mm256_shuffle_epi8` / `_mm256_maddubs_epi16` / POPCNT) and `aarch64` (NEON `vqtbl1q_u8` / `vmull_s8`) kernels bit-identical to `seark_core`; `--no-default-features` compiles under `#![forbid(unsafe_code)]` |
-| `seark-io` | `#![forbid(unsafe_code)]` | Ed25519-verified `seark-registry` catalog/manifest sync, monotonic `catalog_epoch` anti-rollback, privilege-free 3-OS atomic `ACTIVE_REV` pointer switching, `< 1 ms` CoW pack mounting, P5 DNS-rebinding-resistant SSRF Grounding Fetcher + RFC 9309 `robots.txt`, clean-room official `rustdoc` HTML ingester, and opt-in `--workspace-hints` lockfile resolver |
-| `seark-cli` | `#![forbid(unsafe_code)]` | `seark` single static binary (`pack build`, `pack compact`, `pack tombstones`, `pack upsert-tombstones`, `pack sign-catalog`, `sync`, `fetch`, `mcp`, `verify`, `search`, `bench`) with zero external or C/OpenSSL dependencies |
+| `seark-io` | `#![forbid(unsafe_code)]` | Pure-Rust `rustls` (`rustls-rustcrypto` + `webpki-roots`, zero C/OpenSSL) HTTPS transport with explicit `ApprovedAddr` TCP / `VerifiedHost` SNI separation, Ed25519-verified `seark-registry` + Hugging Face Hub 40-char `hf_rev` sync, monotonic `catalog_epoch` anti-rollback, privilege-free 3-OS atomic `ACTIVE_REV` switching, RFC 9309 `robots.txt`, clean-room `rustdoc` HTML ingester, and `--workspace-hints` lockfile resolver |
+| `seark-cli` | `#![forbid(unsafe_code)]` | Single static `seark` binary (`registry`, `sync`, `search`, `mcp`, `fetch`, `pack build`, `pack compact`, `pack tombstones`, `pack upsert-tombstones`, `pack sign-catalog`, `verify`, `bench`) |
 
-See [`docs/SPEC.md`](docs/SPEC.md) for the complete v0.2 Clean-Room Design Specification.
+See [`docs/SPEC.md`](docs/SPEC.md) for the v0.2 Clean-Room Design Specification.
 
-## Quick Start
+## Building & Publishing Custom `.srk` Packs
 
 ```bash
-# Build & run full test suite (default SIMD/mmap + 100% forbid(unsafe_code) fallback)
-cargo test --workspace
-cargo test --workspace --no-default-features
-
-# Ingest an official local rustdoc HTML directory (e.g. Rust stdlib) into a RaBitQ + SQ4 .srk pack
-cargo run --release -p seark-cli -- pack build \
+# Build a local rustdoc HTML directory into a full_text RaBitQ + SQ4 .srk pack
+seark pack build \
   --rustdoc-html "$(rustc --print sysroot)/share/doc/rust/html/std" \
   --out ./rust-std.srk \
   --mode full_text \
   --quant rabitq \
   --fine-sq4 \
   --pack-id rust-std \
-  --scope-tag rust-std
-
-# Run 3-channel L1 hybrid search (Dense RaBitQ/SQ4 + Sparse BMW + Identifier exact/suffix)
-cargo run --release -p seark-cli -- search "std::vec::Vec::push" \
-  --packs ./rust-std.srk --workspace-hints --top-k 5
+  --scope-tag rust-std \
+  --url-prefix https://doc.rust-lang.org/std/
 
 # Compact base + delta overlays + tombstones into a fresh generation-0 base.srk (when >15% threshold)
-cargo run --release -p seark-cli -- pack compact ./base.srk \
+seark pack compact ./base.srk \
   --delta ./delta-0001.srk --tombstones ./tombstones.bin \
   --out ./compacted.srk --if-needed
 
-# Synchronize signed packs from a registry mirror into an atomic ACTIVE_REV local store
-cargo run --release -p seark-cli -- sync \
-  --registry ./registry-mirror --store ~/.local/share/seark/store \
-  --pubkey "RWQ..." --require-signature --auto-compact
-
-# Launch embedded MCP server (--stdio or --http 127.0.0.1:29484) enforcing P2 & P6 witnesses
-cargo run --release -p seark-cli -- mcp --stdio --packs ./rust-std.srk --workspace-hints
+# Sign a registry catalog.toml with an Ed25519 seed
+seark pack sign-catalog --seed-hex <64hex> --key-id SEARK001 \
+  --in ./catalog.toml --out ./catalog.toml.minisig
 ```
 
-## Formal Verification (Kani P1–P6)
+## Measured Performance (Official Rust `std` Corpus, ~63.4k Chunks)
+
+| Operation | Measured Result | Notes |
+| :--- | :--- | :--- |
+| Cold CoW `mmap` mount (`ACTIVE_REV`) | **0.034 – 0.041 ms** | Zero heap index deserialization |
+| 3-channel L1 hybrid search (`--top-k 5`) | **p50 3.9 ms / p95 4.55 – 7.46 ms** | `Hit@5 = 92.86%` across canonical stdlib suite |
+| Lossless binary compaction (`63,791 -> 53,791` docs) | **1.554 s** | Zero re-quantization loss; automatic `(url, anchor)` upsert dedup |
+| Remote HTTPS `seark-registry` + HF `rust-std` sync (35.6 MiB) | **~5 – 6 s** (local mirror **253 ms**) | Ed25519 Minisign + full BLAKE3 + section CRC32C + atomic `ACTIVE_REV` |
+| Kani bounded model checking (`cargo kani -p seark-core`) | **11 / 11 harnesses verified** | Proof Obligations P1–P6 (`0` failures) |
+
+## Verification & Testing
 
 ```bash
+cargo test --workspace
+cargo test --workspace --no-default-features
 cargo kani -p seark-core
 ```
 
