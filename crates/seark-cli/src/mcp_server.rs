@@ -8,6 +8,10 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
+use seark_core::budget::{
+    BudgetPackConfig, DEFAULT_SESSION_SEEN_DOCS_CAPACITY, SessionSeenDocs, estimate_tokens,
+    pack_search_hits, truncate_to_token_budget,
+};
 use seark_core::hash::xxh3_64;
 use seark_core::l1_engine::{PackMount, SearchKernels, SearchParams, search_packs_with_kernels};
 use seark_core::mcp_session::{
@@ -126,14 +130,20 @@ impl Default for McpServerConfig {
     }
 }
 
-/// Stateful MCP request processor maintaining bounded per-session P6 URL allowlists.
+struct McpSessionState {
+    allowlist: SessionAllowlist,
+    seen_docs: SessionSeenDocs,
+}
+
+/// Stateful MCP request processor maintaining bounded per-session P6 URL allowlists
+/// and P7 seen-chunk delta deduplication state.
 pub struct McpEngine<'a, F: McpPageFetcher> {
     packs: &'a [MountedPackDescriptor<'a>],
     mount_slice: Vec<PackMount<'a>>,
     kernels: SearchKernels<'a>,
     config: McpServerConfig,
     fetcher: F,
-    sessions: BTreeMap<String, SessionAllowlist>,
+    sessions: BTreeMap<String, McpSessionState>,
     session_order: VecDeque<String>,
     next_session_nonce: u64,
 }
@@ -166,7 +176,7 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
         format!("seark-sess-{n:04x}-{h:016x}")
     }
 
-    fn session_allowlist_mut(&mut self, session_key: &str) -> &mut SessionAllowlist {
+    fn session_state_mut(&mut self, session_key: &str) -> &mut McpSessionState {
         if !self.sessions.contains_key(session_key) {
             while self.sessions.len() >= MAX_HTTP_SESSIONS {
                 if let Some(oldest) = self.session_order.pop_front() {
@@ -183,7 +193,10 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             let sid = xxh3_64(session_key.as_bytes());
             self.sessions.insert(
                 session_key.to_owned(),
-                SessionAllowlist::new(sid, self.config.allowlist_capacity),
+                McpSessionState {
+                    allowlist: SessionAllowlist::new(sid, self.config.allowlist_capacity),
+                    seen_docs: SessionSeenDocs::new(DEFAULT_SESSION_SEEN_DOCS_CAPACITY),
+                },
             );
             self.session_order.push_back(session_key.to_owned());
         }
@@ -273,13 +286,13 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
         let tools = vec![
             tool_schema(
                 "seark_search",
-                "Local-first L1 3-channel hybrid search (Dense RaBitQ/SQ4 + Sparse BMW + Identifier exact/suffix) over verified .srk packs. Automatically registers returned HTTP(S) URLs into this MCP session's P6 allowlist.",
+                "Local-first L1 hybrid search (Dense RaBitQ/SQ4 + Sparse BMW + Identifier exact/suffix + Katakana<->ASCII consonant-skeleton cross-script matching) over verified .srk packs. Supports strict P7 token budgets, 0-token low-confidence passthrough, and per-session KV delta deduplication.",
                 JsonValue::obj([
                     (
                         "query",
                         prop_schema(
                             "string",
-                            "Search query (identifiers, error codes, or natural language)",
+                            "Search query (identifiers, error codes, English, or Japanese Katakana/mixed prose)",
                         ),
                     ),
                     (
@@ -298,12 +311,37 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                         "prefer_scope",
                         prop_schema("string", "Optional soft-boosted scope_tag"),
                     ),
+                    (
+                        "budget_tokens",
+                        prop_schema(
+                            "integer",
+                            "Optional strict upper bound on packed_context & snippet tokens (P7 verified)",
+                        ),
+                    ),
+                    (
+                        "passthrough",
+                        prop_schema(
+                            "boolean",
+                            "If true, emit 0 tokens and empty hits when L1 confidence falls below threshold",
+                        ),
+                    ),
+                    (
+                        "min_score_q16",
+                        prop_schema("integer", "Optional Q0.16 score floor (0..=65536)"),
+                    ),
+                    (
+                        "dedup_session",
+                        prop_schema(
+                            "boolean",
+                            "If true, omit redundant body text for chunks already delivered in this MCP session",
+                        ),
+                    ),
                 ]),
                 &["query"],
             ),
             tool_schema(
                 "seark_read_chunk",
-                "Reads a grounded chunk offline from a local full_text .srk pack by (pack_id_hash, gen_id, local_doc_id) or URL, enforcing P2 tombstone exclusion.",
+                "Reads a grounded chunk offline from a local full_text .srk pack by (pack_id_hash, gen_id, local_doc_id) or URL, enforcing P2 tombstone exclusion and optional token budgets.",
                 JsonValue::obj([
                     (
                         "pack_id_hash",
@@ -328,12 +366,19 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                             "Maximum body characters to return (default 4000)",
                         ),
                     ),
+                    (
+                        "budget_tokens",
+                        prop_schema(
+                            "integer",
+                            "Optional strict token budget cap on returned body text",
+                        ),
+                    ),
                 ]),
                 &[],
             ),
             tool_schema(
                 "seark_read_page",
-                "Reads full grounded page or anchor section for a URL previously returned by seark_search in this session (enforces P6 SessionApprovedUrl witness + offline full_text .srk priority + P5 SSRF-guarded live fetch fallback).",
+                "Reads full grounded page or anchor section for a URL previously returned by seark_search in this session (enforces P6 SessionApprovedUrl witness + offline full_text .srk priority + P5 SSRF-guarded live fetch fallback + optional P7 token budget).",
                 JsonValue::obj([
                     (
                         "url",
@@ -349,6 +394,13 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                     (
                         "max_chars",
                         prop_schema("integer", "Maximum characters to extract (default 4000)"),
+                    ),
+                    (
+                        "budget_tokens",
+                        prop_schema(
+                            "integer",
+                            "Optional strict token budget cap on returned page content",
+                        ),
                     ),
                     (
                         "prefer_offline",
@@ -453,6 +505,23 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                     .and_then(|h| h.preferred_scope.clone())
             });
 
+        let budget_tokens = args
+            .get("budget_tokens")
+            .and_then(JsonValue::as_usize)
+            .map(|b| b.clamp(1, 131_072));
+        let passthrough = args
+            .get("passthrough")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let min_score_q16 = args
+            .get("min_score_q16")
+            .and_then(JsonValue::as_u64)
+            .map(|v| v.min(65_536) as u32);
+        let dedup_session = args
+            .get("dedup_session")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+
         let search_params = SearchParams {
             query: query.clone(),
             top_k,
@@ -465,10 +534,23 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
         let resp = search_packs_with_kernels(&self.mount_slice, &search_params, self.kernels)
             .map_err(|e| format!("L1 search failed: {e}"))?;
 
-        let mut urls_to_register = Vec::with_capacity(resp.hits.len());
-        let mut hits_json = Vec::with_capacity(resp.hits.len());
+        let pack_cfg = BudgetPackConfig {
+            budget_tokens,
+            passthrough,
+            min_score_q16,
+            dedup_session,
+        };
 
-        for (idx, h) in resp.hits.iter().enumerate() {
+        let packed = {
+            let sess = self.session_state_mut(session_key);
+            pack_search_hits(&resp, &pack_cfg, Some(&mut sess.seen_docs))
+        };
+
+        let mut urls_to_register = Vec::with_capacity(packed.hits.len());
+        let mut hits_json = Vec::with_capacity(packed.hits.len());
+
+        for (idx, ph) in packed.hits.iter().enumerate() {
+            let h = &ph.hit;
             urls_to_register.push(h.meta.url.clone());
             let full_url = if h.meta.anchor.is_empty() {
                 h.meta.url.clone()
@@ -527,17 +609,20 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                 "trust_level".to_owned(),
                 JsonValue::Str("verified_local_pack".to_owned()),
             );
-            if let Some(ref body) = h.body {
+            if ph.already_seen_in_session {
+                hit_map.insert("already_seen_in_session".to_owned(), JsonValue::Bool(true));
+            }
+            if let Some(ref body) = ph.trimmed_body {
                 hit_map.insert("body".to_owned(), JsonValue::Str(body.clone()));
             }
             hits_json.push(JsonValue::Object(hit_map));
         }
 
         // Register all canonical HTTP(S) hit URLs in this session's P6 allowlist.
-        let allowlist = self.session_allowlist_mut(session_key);
+        let sess = self.session_state_mut(session_key);
         let mut registered = 0u64;
         for u in &urls_to_register {
-            if allowlist.register_search_result_url(u).is_ok() {
+            if sess.allowlist.register_search_result_url(u).is_ok() {
                 registered += 1;
             }
         }
@@ -550,6 +635,16 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                 JsonValue::Uint(resp.live_candidate_count as u64),
             ),
             ("l2_fallback", JsonValue::Bool(resp.should_fallback_to_l2)),
+            ("passthrough", JsonValue::Bool(packed.passthrough_triggered)),
+            (
+                "packed_tokens",
+                JsonValue::Uint(packed.packed_tokens as u64),
+            ),
+            (
+                "skipped_seen_docs",
+                JsonValue::Uint(packed.skipped_seen_docs as u64),
+            ),
+            ("packed_context", JsonValue::Str(packed.packed_context)),
             ("session_registered_urls", JsonValue::Uint(registered)),
             (
                 "timings_us",
@@ -570,6 +665,10 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             .and_then(JsonValue::as_usize)
             .unwrap_or(4_000)
             .clamp(64, 32_768);
+        let budget_tokens = args
+            .get("budget_tokens")
+            .and_then(JsonValue::as_usize)
+            .map(|b| b.clamp(1, 131_072));
 
         if let Some(raw_url) = args
             .get("url")
@@ -623,10 +722,11 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                                 .section_slice(SectionKind::BodyChunks)
                                 .map_err(|e| e.to_string())?
                             {
-                                Some(truncate_utf8(
+                                let char_capped = truncate_utf8(
                                     &decode_body_chunk(bs, doc_id).map_err(|e| e.to_string())?,
                                     max_chars,
-                                ))
+                                );
+                                Some(apply_optional_token_budget(char_capped, budget_tokens))
                             } else {
                                 None
                             };
@@ -698,10 +798,11 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                 .section_slice(SectionKind::BodyChunks)
                 .map_err(|e| e.to_string())?
             {
-                Some(truncate_utf8(
+                let char_capped = truncate_utf8(
                     &decode_body_chunk(bs, local_doc_id).map_err(|e| e.to_string())?,
                     max_chars,
-                ))
+                );
+                Some(apply_optional_token_budget(char_capped, budget_tokens))
             } else {
                 None
             };
@@ -740,6 +841,10 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             .and_then(JsonValue::as_usize)
             .unwrap_or(4_000)
             .clamp(64, 32_768);
+        let budget_tokens = args
+            .get("budget_tokens")
+            .and_then(JsonValue::as_usize)
+            .map(|b| b.clamp(1, 131_072));
         let prefer_offline = args
             .get("prefer_offline")
             .and_then(JsonValue::as_bool)
@@ -747,7 +852,8 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
 
         // P6 MANDATORY WITNESS GATE: Reject any URL not registered by `seark_search` in this session!
         let approved: SessionApprovedUrl = self
-            .session_allowlist_mut(session_key)
+            .session_state_mut(session_key)
+            .allowlist
             .authorize(raw_url)
             .map_err(|e| format!("P6 session allowlist violation: {e}"))?;
 
@@ -755,6 +861,8 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             && let Some((title, assembled, chunk_count)) =
                 self.try_read_offline_page(&approved, anchor_opt.as_deref(), max_chars)?
         {
+            let content = apply_optional_token_budget(assembled, budget_tokens);
+            let content_tokens = estimate_tokens(&content) as u64;
             return Ok(JsonValue::obj([
                 ("url", JsonValue::Str(approved.as_str().to_owned())),
                 ("anchor", JsonValue::Str(anchor_opt.unwrap_or_default())),
@@ -765,13 +873,16 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                     JsonValue::Str("verified_local_pack".to_owned()),
                 ),
                 ("chunks_merged", JsonValue::Uint(chunk_count as u64)),
-                ("content", JsonValue::Str(assembled)),
+                ("content_tokens", JsonValue::Uint(content_tokens)),
+                ("content", JsonValue::Str(content)),
             ]));
         }
 
         let fetched =
             self.fetcher
                 .fetch_session_url(&approved, anchor_opt.as_deref(), max_chars)?;
+        let content = apply_optional_token_budget(fetched.extracted_text, budget_tokens);
+        let content_tokens = estimate_tokens(&content) as u64;
         Ok(JsonValue::obj([
             ("url", JsonValue::Str(fetched.final_url)),
             ("anchor", JsonValue::Str(anchor_opt.unwrap_or_default())),
@@ -782,7 +893,8 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                 "trust_level",
                 JsonValue::Str(fetched.trust_level.to_owned()),
             ),
-            ("content", JsonValue::Str(fetched.extracted_text)),
+            ("content_tokens", JsonValue::Uint(content_tokens)),
+            ("content", JsonValue::Str(content)),
         ]))
     }
 
@@ -945,15 +1057,17 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             None => JsonValue::Null,
         };
 
-        let allow = self.session_allowlist_mut(session_key);
-        let sid = allow.session_id();
-        let allow_len = allow.len() as u64;
+        let sess = self.session_state_mut(session_key);
+        let sid = sess.allowlist.session_id();
+        let allow_len = sess.allowlist.len() as u64;
+        let seen_len = sess.seen_docs.len() as u64;
 
         JsonValue::obj([
             ("pack_count", JsonValue::Uint(self.packs.len() as u64)),
             ("packs", JsonValue::Array(pack_items)),
             ("session_id", JsonValue::Str(format!("{sid:016x}"))),
             ("session_allowlist_count", JsonValue::Uint(allow_len)),
+            ("session_seen_docs_count", JsonValue::Uint(seen_len)),
             ("workspace_hints", hints_val),
         ])
     }
@@ -1033,6 +1147,13 @@ fn prop_schema(ty: &'static str, desc: &'static str) -> JsonValue {
         ("type", JsonValue::Str(ty.to_owned())),
         ("description", JsonValue::Str(desc.to_owned())),
     ])
+}
+
+fn apply_optional_token_budget(text: String, budget_tokens: Option<usize>) -> String {
+    match budget_tokens {
+        Some(b) => truncate_to_token_budget(&text, b).0.to_owned(),
+        None => text,
+    }
 }
 
 fn truncate_utf8(s: &str, max_chars: usize) -> String {
@@ -1644,5 +1765,125 @@ mod tests {
         assert!(s3.contains("\"isError\":false"));
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn katakana_cross_script_budget_passthrough_and_session_dedup_mcp() {
+        let (srk_bytes, tb_bytes) = build_test_srk_bytes(true);
+        let report = seark_io::BundleVerifyReport {
+            pack_id_hash: xxh3_64(b"rust-std"),
+            model_id_hash: xxh3_64(b"m"),
+            base_docs: 2,
+            delta_count: 0,
+            delta_docs: 0,
+            deleted_docs: 1,
+            live_docs: 1,
+            compaction_needed: true,
+            elapsed_micros: 10,
+        };
+        let mount = PackMount::new(
+            seark_core::srk_format::SrkView::parse(&srk_bytes).unwrap(),
+            Vec::new(),
+            Some(seark_core::tombstone::TombstoneFileView::parse(&tb_bytes).unwrap()),
+        )
+        .unwrap();
+        let descs = [MountedPackDescriptor {
+            label: "rust-std".to_owned(),
+            active_rev: Some("rev1".to_owned()),
+            report,
+            mount,
+        }];
+        let mut engine = McpEngine::new(
+            &descs,
+            SearchKernels::default(),
+            McpServerConfig::default(),
+            NoopOfflineFetcher,
+        );
+
+        // 1. Space-free Japanese Katakana query ("ベクタにプッシュする") hits English `std::vec::Vec::push`!
+        let r1 = engine
+            .handle_raw_json(
+                "sess-ja",
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_search\",\"arguments\":{\"query\":\"ベクタにプッシュする\",\"budget_tokens\":60,\"dedup_session\":true}}}",
+            )
+            .unwrap();
+        let text1 = r1
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        let p1 = parse_json(text1).unwrap();
+        assert_eq!(
+            p1.get("passthrough").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert!(p1.get("packed_tokens").and_then(JsonValue::as_u64).unwrap() <= 60);
+        let hits1 = p1.get("hits").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(hits1.len(), 1);
+        assert_eq!(
+            hits1[0].get("title").and_then(JsonValue::as_str),
+            Some("std::vec::Vec::push")
+        );
+        assert!(hits1[0].get("body").is_some());
+
+        // 2. Second identical query in same session with dedup_session=true omits duplicate body!
+        let r2 = engine
+            .handle_raw_json(
+                "sess-ja",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_search\",\"arguments\":{\"query\":\"ベクタにプッシュする\",\"budget_tokens\":60,\"dedup_session\":true}}}",
+            )
+            .unwrap();
+        let text2 = r2
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        let p2 = parse_json(text2).unwrap();
+        assert_eq!(
+            p2.get("skipped_seen_docs").and_then(JsonValue::as_u64),
+            Some(1)
+        );
+        let hits2 = p2.get("hits").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(
+            hits2[0]
+                .get("already_seen_in_session")
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert!(hits2[0].get("body").is_none());
+
+        // 3. Unrelated query with passthrough=true & high min_score_q16 returns 0 tokens!
+        let r3 = engine
+            .handle_raw_json(
+                "sess-ja",
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_search\",\"arguments\":{\"query\":\"unrelated quantum toaster\",\"passthrough\":true,\"min_score_q16\":55000}}}",
+            )
+            .unwrap();
+        let text3 = r3
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        let p3 = parse_json(text3).unwrap();
+        assert_eq!(
+            p3.get("passthrough").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(p3.get("packed_tokens").and_then(JsonValue::as_u64), Some(0));
+        assert_eq!(
+            p3.get("hits")
+                .and_then(JsonValue::as_array)
+                .map(<[JsonValue]>::len),
+            Some(0)
+        );
     }
 }

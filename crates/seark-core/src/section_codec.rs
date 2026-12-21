@@ -9,7 +9,12 @@ use crate::bmw::{PostingBlock, TermPostingList};
 use crate::checked_slice::{CheckedSlice, SliceBoundsError};
 use crate::hash::xxh3_64;
 use crate::ident_index::{
-    IdentEntry, IdentIndex, expand_symbol_index_terms, extract_query_identifiers,
+    IdentEntry, IdentIndex, expand_symbol_index_terms, expand_symbol_phonetic_terms,
+    extract_query_identifiers,
+};
+use crate::phonetic::{
+    CharScript, ascii_consonant_skeletons, is_japanese_hiragana_stopword,
+    katakana_consonant_skeleton, phonetic_term_key, split_script_runs,
 };
 use crate::srk_format::SrkVerifyError;
 
@@ -23,7 +28,7 @@ pub const BODY_MAGIC: [u8; 4] = *b"SBOD";
 /// Maximum postings per block in Section 4 (`SparseInverted`).
 pub const SPARSE_BLOCK_SIZE: usize = 128;
 /// Maximum top-weighted sparse terms retained per document.
-pub const MAX_DOC_SPARSE_TERMS: usize = 48;
+pub const MAX_DOC_SPARSE_TERMS: usize = 64;
 /// Maximum unique sparse terms retained per query.
 pub const MAX_QUERY_SPARSE_TERMS: usize = 32;
 /// Number of documents stored per seekable compressed frame in Sections 6 and 7.
@@ -68,74 +73,126 @@ fn is_stopword(tok: &str) -> bool {
     STOPWORDS.binary_search(&tok).is_ok()
 }
 
-/// Splits text into lowercased alphanumeric tokens, decomposing `snake_case` and
-/// `camelCase` boundaries while filtering common English and code stopwords.
-fn split_subword_tokens(text: &str) -> Vec<String> {
-    let mut raw_words: Vec<String> = Vec::new();
-    let mut cur = String::new();
+/// Splits multilingual + code text into normalized lexical tokens AND cross-script
+/// `ph:<skeleton>` consonant-skeleton features.
+///
+/// - Splits Unicode script transitions (`Katakana` ↔ `Hiragana` ↔ `CjkKanji` ↔ `AsciiAlnum`)
+///   so space-free Japanese sentences (`"参照カウントと共有ポインタ"`) separate cleanly.
+/// - Splits `camelCase` / `PascalCase` inside ASCII runs while emitting both subwords and
+///   their `ph:<skeleton>` keys (at secondary weight for ASCII docs, primary weight for Katakana).
+fn extract_sparse_token_events(text: &str, include_ascii_phonetic: bool) -> Vec<(String, u32)> {
+    let mut events: Vec<(String, u32)> = Vec::new();
 
-    for ch in text.chars() {
-        if ch.is_alphanumeric() {
-            cur.push(ch);
-        } else if !cur.is_empty() {
-            raw_words.push(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.is_empty() {
-        raw_words.push(cur);
-    }
-
-    let mut out = Vec::new();
-    for word in raw_words {
-        // Split camelCase / PascalCase transitions inside each word.
-        let mut part = String::new();
-        let mut prev_is_lower_or_digit = false;
-        let chars: Vec<char> = word.chars().collect();
-        for (i, &ch) in chars.iter().enumerate() {
-            let next_is_lower = chars.get(i + 1).is_some_and(|c| c.is_lowercase());
-            let split_here =
-                !part.is_empty() && ch.is_uppercase() && (prev_is_lower_or_digit || next_is_lower);
-            if split_here {
-                let lower = part.to_lowercase();
-                if lower.len() >= 2 && !is_stopword(&lower) {
-                    out.push(lower);
+    for (word, script) in split_script_runs(text) {
+        match script {
+            CharScript::AsciiAlnum => {
+                // If `word` is a compound CamelCase word (`HashMap`, `BufReader`, `BTreeMap`),
+                // also emit the whole compound's consonant skeleton so single Katakana compounds
+                // (`ハッシュマップ`, `バッファリーダ`, `ビーツリーマップ`) match directly!
+                let mut subparts: Vec<String> = Vec::new();
+                let mut part = String::new();
+                let mut prev_is_lower_or_digit = false;
+                let chars: Vec<char> = word.chars().collect();
+                for (i, &ch) in chars.iter().enumerate() {
+                    let next_is_lower = chars.get(i + 1).is_some_and(|c| c.is_lowercase());
+                    let split_here = !part.is_empty()
+                        && ch.is_uppercase()
+                        && (prev_is_lower_or_digit || next_is_lower);
+                    if split_here {
+                        subparts.push(part.to_lowercase());
+                        part.clear();
+                    }
+                    part.push(ch);
+                    prev_is_lower_or_digit = ch.is_lowercase() || ch.is_ascii_digit();
                 }
-                part.clear();
+                if !part.is_empty() {
+                    subparts.push(part.to_lowercase());
+                }
+
+                if subparts.len() >= 2 {
+                    let whole_lower = word.to_lowercase();
+                    if whole_lower.len() >= 2 && !is_stopword(&whole_lower) {
+                        events.push((whole_lower, 2));
+                    }
+                    if include_ascii_phonetic {
+                        for skel in ascii_consonant_skeletons(&word) {
+                            events.push((phonetic_term_key(&skel), 1));
+                        }
+                    }
+                }
+                for lower in subparts {
+                    if lower.len() >= 2 && !is_stopword(&lower) {
+                        events.push((lower.clone(), 2));
+                        if include_ascii_phonetic {
+                            for skel in ascii_consonant_skeletons(&lower) {
+                                events.push((phonetic_term_key(&skel), 1));
+                            }
+                        }
+                    }
+                }
             }
-            part.push(ch);
-            prev_is_lower_or_digit = ch.is_lowercase() || ch.is_ascii_digit();
-        }
-        if !part.is_empty() {
-            let lower = part.to_lowercase();
-            if lower.len() >= 2 && !is_stopword(&lower) {
-                out.push(lower);
+            CharScript::Katakana => {
+                if word.chars().count() >= 2 {
+                    events.push((word.clone(), 2));
+                }
+                if let Some(skel) = katakana_consonant_skeleton(&word) {
+                    events.push((phonetic_term_key(&skel), 3));
+                }
             }
+            CharScript::Hiragana => {
+                if !is_japanese_hiragana_stopword(&word) {
+                    events.push((word, 1));
+                }
+            }
+            CharScript::CjkKanji => {
+                let chars: Vec<char> = word.chars().collect();
+                if !chars.is_empty() {
+                    events.push((word.clone(), 2));
+                    if chars.len() >= 3 {
+                        for win in chars.windows(2) {
+                            let bg: String = win.iter().collect();
+                            events.push((bg, 1));
+                        }
+                    }
+                }
+            }
+            CharScript::OtherAlnum => {
+                let lower = word.to_lowercase();
+                if lower.chars().count() >= 2 {
+                    events.push((lower, 2));
+                }
+            }
+            CharScript::Separator => {}
         }
     }
-    out
+
+    events
 }
 
-/// Document-side sparse tokenizer: lowercased alphanumeric/subword + snake/camel
-/// split tokens, stopword filtered, TF log-scaled `u8` weights (`1..=255`),
-/// capped at the top 48 weighted terms hashed via `xxh3_64`.
+/// Document-side sparse tokenizer: lowercased alphanumeric/subword + snake/camel +
+/// Unicode script-boundary tokens + cross-script `ph:<skeleton>` keys, stopword filtered,
+/// log-scaled `u8` weights (`1..=255`), capped at the top [`MAX_DOC_SPARSE_TERMS`] terms.
 #[must_use]
 pub fn tokenize_sparse_terms(text: &str) -> Vec<(u64, u8)> {
-    let tokens = split_subword_tokens(text);
-    if tokens.is_empty() {
+    let events = extract_sparse_token_events(text, true);
+    if events.is_empty() {
         return Vec::new();
     }
 
     let mut counts: HashMap<u64, u32> = HashMap::new();
-    for tok in tokens {
+    for (tok, weight_units) in events {
         let h = xxh3_64(tok.as_bytes());
-        *counts.entry(h).or_insert(0) += 1;
+        *counts.entry(h).or_insert(0) += weight_units;
     }
 
     let mut weighted: Vec<(u64, u8)> = counts
         .into_iter()
-        .map(|(h, tf)| {
-            // Log-scaled TF mapped into 1..=255: 1 + round(32 * ln(1 + tf)).
-            let scaled = (1.0 + 32.0 * (1.0 + tf as f64).ln())
+        .map(|(h, tf_units)| {
+            // Lexical tokens contribute 2 units per occurrence (`tf = tf_units / 2.0`),
+            // while secondary ASCII `ph:` skeletons contribute 1 unit so lexical tokens
+            // always take priority before `MAX_DOC_SPARSE_TERMS` truncation.
+            let effective_tf = (tf_units as f64) * 0.5;
+            let scaled = (1.0 + 32.0 * (1.0 + effective_tf).ln())
                 .round()
                 .clamp(1.0, 255.0) as u8;
             (h, scaled)
@@ -149,14 +206,16 @@ pub fn tokenize_sparse_terms(text: &str) -> Vec<(u64, u8)> {
 }
 
 /// Query-side sparse tokenizer: up to 32 unique tokens with IDF weight `u16`.
+/// Emits `ph:<skeleton>` keys automatically for Katakana loanwords (without diluting
+/// pure-English queries with redundant phonetic tokens).
 pub fn tokenize_sparse_query(query: &str, idf_lookup: impl Fn(u64) -> u16) -> Vec<(u64, u16)> {
-    let tokens = split_subword_tokens(query);
-    if tokens.is_empty() {
+    let events = extract_sparse_token_events(query, false);
+    if events.is_empty() {
         return Vec::new();
     }
 
     let mut seen: BTreeMap<u64, u16> = BTreeMap::new();
-    for tok in tokens {
+    for (tok, _) in events {
         let h = xxh3_64(tok.as_bytes());
         if let std::collections::btree_map::Entry::Vacant(e) = seen.entry(h) {
             let w = idf_lookup(h);
@@ -195,16 +254,21 @@ pub fn encode_text_dense_f32(text: &str, dense_dim: usize) -> Vec<f32> {
         })
         .collect();
 
-    // Word token features (stronger weight).
-    for tok in split_subword_tokens(text) {
+    // Word & cross-script consonant-skeleton features.
+    for (tok, weight_units) in extract_sparse_token_events(text, true) {
+        let w = if tok.starts_with("ph:") {
+            if weight_units >= 3 { 2.2 } else { 0.25 }
+        } else {
+            2.0
+        };
         let h0 = xxh3_64(tok.as_bytes());
         let h1 = h0.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
         let idx0 = (h0 as usize) % dim;
         let sign0 = if (h0 >> 63) == 0 { 1.0 } else { -1.0 };
         let idx1 = (h1 as usize) % dim;
         let sign1 = if (h1 >> 63) == 0 { 1.0 } else { -1.0 };
-        vec[idx0] += 2.0 * sign0;
-        vec[idx1] += 2.0 * sign1;
+        vec[idx0] += w * sign0;
+        vec[idx1] += w * sign1;
     }
 
     // Character 3-gram and 4-gram features.
@@ -685,6 +749,14 @@ pub fn build_ident_section(doc_texts_and_titles: &[&str]) -> (u64, Vec<u8>) {
                     .entry(doc_id)
                     .or_insert(false);
                 *entry |= is_exact;
+            }
+            for (ph_term, is_leaf_exact) in expand_symbol_phonetic_terms(&ident) {
+                let entry = term_docs
+                    .entry(ph_term)
+                    .or_default()
+                    .entry(doc_id)
+                    .or_insert(false);
+                *entry |= is_leaf_exact;
             }
         }
     }

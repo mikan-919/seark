@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "seark-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "seark-core",
  "seark-io",
@@ -739,11 +739,11 @@ dependencies = [
 
 [[package]]
 name = "seark-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "seark-io"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustls",
  "rustls-pki-types",
@@ -755,11 +755,11 @@ dependencies = [
 
 [[package]]
 name = "seark-mmap"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "seark-simd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "seark-core",
 ]

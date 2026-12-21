@@ -3,7 +3,7 @@
 - **対象実装言語**: Rust（Edition 2024、コア・ネットワーク・MCP クレート `#![forbid(unsafe_code)]`）＋ Kani Rust Verifier（有界モデル検査）
 - **対応プラットフォーム**: Linux（`x86_64` / `aarch64`、glibc & musl）、macOS（Apple Silicon `aarch64` / `x86_64`）、Windows（`x86_64` / `aarch64` MSVC）— C/OpenSSL 依存ゼロの単一静的バイナリ配布
 - **ライセンス**: `MIT OR Apache-2.0`（完全クリーンルーム設計）
-- **最終更新**: 2026-12-20（v0.2 Milestone 0〜3 実装完了: 3-OS 構成・64B境界検証・Q0.16固定小数点融合・ロスレス `.srk` コンパクション・`seark-registry` + Hugging Face Hub 40文字 `hf_rev` 直結同期・Pure-Rust `rustls` SNI分離SSRF境界・Kani P1〜P6 全11証明完了）
+- **最終更新**: 2026-12-21（v0.2.0 Phase 1 実装完了: 辞書ゼロ Katakana ↔ ASCII 子音骨格クロススクリプト検索・Unicode 文字種境界トークナイザ・厳密トークン予算パッキング `budget_tokens` & 0トークン `passthrough` & セッション既読チャンク重複排除 `dedup_session`・Kani P1〜P7 全13証明完了）
 
 ## 1. プロジェクト概要とクリーンルーム原則
 
@@ -169,15 +169,15 @@ POSIX シンボリックリンクに依存せず、`ACTIVE_REV.tmp` への書き
 
 - `seark registry [list]`
 - `seark sync [<pack_id>...] [--pack <id>...] [--auto-compact]`
-- `seark search <query> [--packs <id_or_file,...>] [--scope <tag>] [--workspace-hints] [--top-k 5] [--json]`
+- `seark search <query> [--packs <id_or_file,...>] [--scope <tag>] [--workspace-hints] [--top-k 5] [--budget-tokens <N>] [--passthrough] [--min-score <0..1|q16>] [--compact-context] [--json]`
 - `seark fetch <url> [--anchor <id>] [--max-chars 4000]`
 - `seark pack build (--input <dir> | --rustdoc-html <dir>) --out <file.srk> [--mode embed_url_only|full_text] [--gen-id 0]`
 - `seark pack compact <base.srk> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] --out <new_base.srk> [--if-needed]`
 - `seark pack sign-catalog --seed-hex <64hex> [--key-id <8chars>] --in <catalog.toml> --out <catalog.toml.minisig>`
 - `seark verify <file.srk> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--json]`
-- `seark mcp [--stdio | --http 127.0.0.1:29484] [--workspace-hints]`（`seark_search`, `seark_read_chunk`, `seark_read_page` [P6 `SessionApprovedUrl` 必須], `seark_pack_status`）
+- `seark mcp [--stdio | --http 127.0.0.1:29484] [--workspace-hints]`（`seark_search` [`budget_tokens`, `passthrough`, `min_score_q16`, `dedup_session` 対応], `seark_read_chunk`, `seark_read_page` [P6 `SessionApprovedUrl` 必須], `seark_pack_status`）
 
-## 8. Rust 型安全性＋Kani 形式検証設計（P1〜P6）
+## 8. Rust 型安全性＋Kani 形式検証設計（P1〜P7）
 
 | ID | 検証対象モジュール | 強制・証明する不変条件（Proof Obligation） |
 | :--- | :--- | :--- |
@@ -187,11 +187,10 @@ POSIX シンボリックリンクに依存せず、`ACTIVE_REV.tmp` への書き
 | **P4** | `seark_core::fusion` | 全 `ScoreQ16` 空間と正規化重みで `u64` 線形結合が非オーバーフローかつ $[0, 65536]$ に収まること |
 | **P5** | `seark_core::net_guard` | 全 $2^{32}$ IPv4・全 $2^{128}$ IPv6 空間で非公開帯域と IPv4 射影バイパスを 100% 拒否すること |
 | **P6** | `seark_core::mcp_session` | セッション `search` 登録済み正規化 URL 以外から `SessionApprovedUrl` を構築不能であること |
+| **P7** | `seark_core::budget` | 任意の `budget_tokens` とチャンク配列に対し `used_tokens <= budget_tokens`・算術非オーバーフロー・`passthrough => 0 tokens`・UTF-8 トークン推定のプレフィックス単調性が常に成立すること |
 
 ## 9. 段階的実装ロードマップ
 
-- **Milestone 0 (完了)**: 形式検証済み `.srk` v1 パーサ/ビルダ・`tombstones.bin` オーバーレイ・P1〜P6 検証コア・`seark-mmap` / `seark-simd` / `seark-io` / `seark-cli`（`pack build` & `verify` < 10 ms）
-- **Milestone 1 (完了)**: L1 3チャンネル検索エンジン統合 & マルチアーキ SIMD 実測（Rust `std` ~63.4k チャンク Hit@5 92.86%、p95 4.55 ms）
-- **Milestone 2 (完了)**: `seark-registry` + Hugging Face Hub 固定 40文字 `hf_rev` 直結配布・ロスレス `.srk` コンパクション & `ACTIVE_REV` アトミック同期（`seark registry list` / `seark sync`）
-- **Milestone 3 (完了)**: Pure-Rust `rustls` SNI 分離 SSRF 証明付き Fetcher & デュアルトランスポート MCP サーバー（`seark mcp`）
-- **Milestone 4 (将来拡張)**: 軽量ニューラル INT8 Query Encoder 内蔵 & 任意 L2 外部検索 API フォールバック
+- **Milestone 0〜3 (完了)**: 形式検証済み `.srk` v1 パーサ/ビルダ・L1 3チャンネル検索・`seark-registry` + Hugging Face Hub 40文字 `hf_rev` 直結配布・ロスレス `.srk` コンパクション・Pure-Rust `rustls` SNI 分離 SSRF Fetcher & デュアルトランスポート MCP サーバー
+- **Phase 1 (`v0.2.0`, 完了)**: 辞書ゼロ Katakana ↔ ASCII 子音骨格クロススクリプト検索（Section 2/3/4/5 統合）・Unicode 文字種境界分割・厳密トークン予算パッキング `budget_tokens` / `0`-token `passthrough` / セッション重複排除 `dedup_session`・Kani P7 形式証明（全13ハーネス）
+- **Phase 2〜4 (次段階)**: 自律 L0 ワーキングメモリ（セッションまたぎ知見昇格）・ライブ Git ワークツリー 3層 LSM 自動同期・外部 JSON 検索 API メタアグリゲータ（L2）

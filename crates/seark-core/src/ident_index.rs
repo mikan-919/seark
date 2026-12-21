@@ -4,6 +4,9 @@
 
 use crate::fusion::ScoreQ16;
 use crate::hash::xxh3_64;
+use crate::phonetic::{
+    ascii_consonant_skeletons, extract_katakana_phonetic_keys, phonetic_term_key,
+};
 
 /// Weight applied to suffix-only identifier matches (`0.70` in Q0.16).
 pub const SUFFIX_MATCH_WEIGHT_Q16: u64 = 45_875;
@@ -14,7 +17,8 @@ const ENTRY_BYTE_LEN: usize = 20;
 const MAGIC: &[u8; 4] = b"SIDX";
 
 /// Extracts compound identifiers (`::`, `.`, `_`, `-`), CLI flags (`--flag`),
-/// and compiler/POSIX error codes (`E0597`, `EINVAL`) from a query string.
+/// compiler/POSIX error codes (`E0597`, `EINVAL`), and cross-script Katakana
+/// consonant-skeleton keys (`ph:<skeleton>`) from a query string.
 pub fn extract_query_identifiers(query: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw_tok in query.split_whitespace() {
@@ -29,7 +33,15 @@ pub fn extract_query_identifiers(query: &str) -> Vec<String> {
             continue;
         }
         if is_identifier_token(tok) {
-            out.push(tok.to_ascii_lowercase());
+            let lower = tok.to_ascii_lowercase();
+            if !out.contains(&lower) {
+                out.push(lower);
+            }
+        }
+    }
+    for ph_key in extract_katakana_phonetic_keys(query) {
+        if !out.contains(&ph_key) {
+            out.push(ph_key);
         }
     }
     out
@@ -97,6 +109,48 @@ pub fn expand_symbol_index_terms(symbol_path: &str) -> Vec<(String, bool)> {
         }
     }
 
+    out
+}
+
+/// Generates cross-script consonant-skeleton terms (`("ph:<skeleton>", is_leaf_exact)`)
+/// for a symbol path so Japanese Katakana queries match qualified code symbols in Section 5.
+#[must_use]
+pub fn expand_symbol_phonetic_terms(symbol_path: &str) -> Vec<(String, bool)> {
+    let trimmed = symbol_path.trim();
+    if trimmed.is_empty() || trimmed.starts_with("--") {
+        return Vec::new();
+    }
+    let segs: Vec<&str> = trimmed
+        .split([':', '.', '/', '-'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let last_idx = segs.len() - 1;
+    for (idx, seg) in segs.iter().enumerate() {
+        let is_leaf = idx == last_idx;
+        for skel in ascii_consonant_skeletons(seg) {
+            let key = phonetic_term_key(&skel);
+            if let Some(existing) = out.iter_mut().find(|(k, _)| k == &key) {
+                existing.1 |= is_leaf;
+            } else {
+                out.push((key, is_leaf));
+            }
+        }
+        if seg.contains('_') {
+            for sub in seg.split('_').filter(|s| s.len() >= 2) {
+                for skel in ascii_consonant_skeletons(sub) {
+                    let key = phonetic_term_key(&skel);
+                    if !out.iter().any(|(k, _)| k == &key) {
+                        out.push((key, false));
+                    }
+                }
+            }
+        }
+    }
     out
 }
 

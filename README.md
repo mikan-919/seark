@@ -17,9 +17,11 @@ seark registry list
 seark sync rust-std
 seark sync seark
 
-# 3. Run 3-channel L1 hybrid search (Dense RaBitQ/SQ4 + Sparse BMW + Identifier exact/suffix)
+# 3. Run 3-channel L1 hybrid search (English or space-free Japanese Katakana cross-script)
 seark search "std::vec::Vec::retain"
-seark search "thread-safe reference-counting pointer shared ownership" --packs rust-std
+seark search "ハッシュマップのエントリ" --packs rust-std
+seark search "ベクタの要素をリテインする" --packs rust-std --budget-tokens 160 --compact-context
+seark search "全く無関係なカレーライスのレシピ" --packs rust-std --passthrough
 
 # 4. Fetch & extract a grounded external HTML section over Pure-Rust rustls + P5 SSRF guard
 seark fetch "https://doc.rust-lang.org/std/vec/struct.Vec.html#method.push" --max-chars 800
@@ -42,16 +44,16 @@ seark mcp --stdio --workspace-hints
 ```
 
 Exposed MCP tools:
-- `seark_search`: 3-channel L1 hybrid search across mounted `.srk` packs; registers returned canonical URLs in the session's P6 LRU allowlist.
-- `seark_read_chunk`: Offline P2-verified chunk retrieval by `(pack_id_hash, gen_id, local_doc_id)`.
-- `seark_read_page`: P6 `SessionApprovedUrl`-gated grounding reader; serves `full_text` `.srk` chunks offline in `< 1 ms` (`verified_local_pack`) or falls back to P5 SSRF-guarded HTTPS fetching (`untrusted_external`).
+- `seark_search`: 3-channel L1 hybrid search across mounted `.srk` packs with zero-dictionary Katakana ↔ ASCII consonant-skeleton cross-script retrieval, strict token-budget packing (`budget_tokens`), low-confidence `0`-token `passthrough` (`min_score_q16`), per-session delivered-chunk deduplication (`dedup_session`), and P6 LRU allowlist registration.
+- `seark_read_chunk`: Offline P2-verified chunk retrieval by `(pack_id_hash, gen_id, local_doc_id)` with optional `budget_tokens` cap.
+- `seark_read_page`: P6 `SessionApprovedUrl`-gated grounding reader with optional `budget_tokens` cap; serves `full_text` `.srk` chunks offline in `< 1 ms` (`verified_local_pack`) or falls back to P5 SSRF-guarded HTTPS fetching (`untrusted_external`).
 - `seark_pack_status`: Reports active mounted packs, revisions, document counts, and compaction status.
 
 ## Architecture & TCB Separation
 
 | Crate | `unsafe` Policy | Role |
 | :--- | :--- | :--- |
-| `seark-core` | `#![forbid(unsafe_code)]` + Kani P1–P6 (`std`-only) | `.srk` v1 parser & 64B-aligned builder (P1), `tombstones.bin` overlay & `LiveDocRef` witness (P2), Block-Max WAND & zero-copy Sections 4/5/6/7 codecs (P3), Q0.16 fixed-point 3-channel score fusion & `scope_tag_id` filter (P4), strict global-unicast IPv4/IPv6 SSRF guard `ApprovedAddr` & `VerifiedHost` (P5), MCP `SessionApprovedUrl` witness (P6), lossless `.srk` multi-generation compaction, pure-Rust BLAKE3 / CRC32C / XXH3_64 / SHA-512 / RFC 8032 Ed25519 & Minisign, IEEE 754 `f16` RNE, RaBitQ 4-bit LUT ADC & SQ4 fine quantization |
+| `seark-core` | `#![forbid(unsafe_code)]` + Kani P1–P7 (`std`-only) | `.srk` v1 parser & 64B-aligned builder (P1), `tombstones.bin` overlay & `LiveDocRef` witness (P2), Block-Max WAND & zero-copy Sections 4/5/6/7 codecs (P3), Q0.16 fixed-point 3-channel score fusion & `scope_tag_id` filter (P4), strict global-unicast IPv4/IPv6 SSRF guard `ApprovedAddr` & `VerifiedHost` (P5), MCP `SessionApprovedUrl` witness (P6), deterministic token-budget packer & `0`-token passthrough / session-dedup kernel (P7), zero-dictionary Katakana ↔ ASCII consonant-skeleton cross-script tokenizer, lossless `.srk` multi-generation compaction, pure-Rust BLAKE3 / CRC32C / XXH3_64 / SHA-512 / RFC 8032 Ed25519 & Minisign, IEEE 754 `f16` RNE, RaBitQ 4-bit LUT ADC & SQ4 fine quantization |
 | `seark-mmap` | Minimal OS FFI (`os-mmap` feature) | Unix `mmap(PROT_READ, MAP_PRIVATE)` and Windows `CreateFileMappingW(PAGE_READONLY)` + `MapViewOfFile(FILE_MAP_COPY)`; `--no-default-features` compiles under `#![forbid(unsafe_code)]` using 64B-aligned `AlignedBuf` |
 | `seark-simd` | Minimal `std::arch` (`simd` feature) | Runtime-dispatched `x86_64` (AVX2 `_mm256_shuffle_epi8` / `_mm256_maddubs_epi16` / POPCNT) and `aarch64` (NEON `vqtbl1q_u8` / `vmull_s8`) kernels bit-identical to `seark_core`; `--no-default-features` compiles under `#![forbid(unsafe_code)]` |
 | `seark-io` | `#![forbid(unsafe_code)]` | Pure-Rust `rustls` (`rustls-rustcrypto` + `webpki-roots`, zero C/OpenSSL) HTTPS transport with explicit `ApprovedAddr` TCP / `VerifiedHost` SNI separation, Ed25519-verified `seark-registry` + Hugging Face Hub 40-char `hf_rev` sync, monotonic `catalog_epoch` anti-rollback, privilege-free 3-OS atomic `ACTIVE_REV` switching, RFC 9309 `robots.txt`, clean-room `rustdoc` HTML ingester, and `--workspace-hints` lockfile resolver |
@@ -88,10 +90,11 @@ seark pack sign-catalog --seed-hex <64hex> --key-id SEARK001 \
 | Operation | Measured Result | Notes |
 | :--- | :--- | :--- |
 | Cold CoW `mmap` mount (`ACTIVE_REV`) | **0.034 – 0.041 ms** | Zero heap index deserialization |
-| 3-channel L1 hybrid search (`--top-k 5`) | **p50 3.9 ms / p95 4.55 – 7.46 ms** | `Hit@5 = 92.86%` across canonical stdlib suite |
+| 3-channel L1 hybrid search (`--top-k 5`) | **p50 4.54 ms / p95 6.70 ms** | `Hit@5 = 92.86%` across canonical English stdlib suite |
+| Katakana ↔ ASCII cross-script search (`rust-std`) | **4.4 – 8.5 ms** (`0` dict / `0` neural weights) | Space-free Japanese queries (`"ハッシュマップのエントリ"`, `"ベクタの要素をリテインする"`) hit English stdlib directly |
 | Lossless binary compaction (`63,791 -> 53,791` docs) | **1.554 s** | Zero re-quantization loss; automatic `(url, anchor)` upsert dedup |
-| Remote HTTPS `seark-registry` + HF `rust-std` sync (35.6 MiB) | **~5 – 6 s** (local mirror **253 ms**) | Ed25519 Minisign + full BLAKE3 + section CRC32C + atomic `ACTIVE_REV` |
-| Kani bounded model checking (`cargo kani -p seark-core`) | **11 / 11 harnesses verified** | Proof Obligations P1–P6 (`0` failures) |
+| Remote HTTPS `seark-registry` + HF `rust-std` sync (~40.4 MiB) | **~5 – 6 s** (local mirror **253 ms**) | Ed25519 Minisign + full BLAKE3 + section CRC32C + atomic `ACTIVE_REV` |
+| Kani bounded model checking (`cargo kani -p seark-core`) | **13 / 13 harnesses verified** | Proof Obligations P1–P7 (`0` failures) |
 
 ## Verification & Testing
 

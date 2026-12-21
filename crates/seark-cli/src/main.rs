@@ -20,6 +20,7 @@ use mcp_server::{
     LiveGroundingFetcher, McpEngine, McpServerConfig, MountedPackDescriptor, NoopOfflineFetcher,
     serve_http, serve_stdio,
 };
+use seark_core::budget::{BudgetPackConfig, pack_search_hits};
 use seark_core::compaction::{CompactionOptions, build_upsert_tombstones, compact_pack_mount};
 use seark_core::ed25519::{MinisignPublicKey, ed25519_public_key_from_seed, sign_minisign};
 use seark_core::hash::xxh3_64;
@@ -169,7 +170,7 @@ seark {VERSION} — Clean-room local-first sparse-dense hybrid search & MCP grou
 USAGE:
     seark registry [list] [--registry <url_or_dir>] [--store <store_dir>] [--pubkey <RWQ...|64hex>] [--allow-unsigned] [--json]
     seark sync [<pack_id>...] [--pack <id>...] [--registry <url_or_dir>] [--store <store_dir>] [--pubkey <RWQ...|64hex>] [--require-signature] [--allow-unsigned] [--auto-compact] [--json]
-    seark search <query> [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--top-k 5] [--max-per-url 2] [--scope <tag>] [--prefer-scope <tag>] [--workspace-hints [--workspace-dir <dir>]] [--json]
+    seark search <query> [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--top-k 5] [--max-per-url 2] [--scope <tag>] [--prefer-scope <tag>] [--workspace-hints [--workspace-dir <dir>]] [--budget-tokens <N>] [--passthrough] [--min-score <0.0..1.0>] [--compact-context] [--json]
     seark mcp [--stdio | --http 127.0.0.1:29484] [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--workspace-hints [--workspace-dir <dir>]] [--offline]
     seark fetch <url> [--anchor <id>] [--max-chars 4000] [--ignore-robots] [--json]
     seark pack build (--input <dir> | --rustdoc-html <dir>) --out <file.srk> [--mode embed_url_only|full_text] [--quant rabitq|binary1b] [--fine-sq4] [--gen-id 0] [--pack-id <name>] [--scope-tag <tag>] [--url-prefix <url>] [--max-files <N>] [--max-chunks <N>] [--dense-dim 512] [--tombstones-out <tombstones.bin>]
@@ -676,6 +677,10 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     let mut preferred_scope: Option<String> = None;
     let mut use_workspace_hints = false;
     let mut workspace_dir = PathBuf::from(".");
+    let mut budget_tokens: Option<usize> = None;
+    let mut passthrough = false;
+    let mut min_score_q16: Option<u32> = None;
+    let mut compact_context = false;
     let mut json_output = false;
 
     let mut i = 0;
@@ -710,6 +715,27 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
             "--workspace-dir" => {
                 workspace_dir = PathBuf::from(next_val(args, &mut i, "--workspace-dir")?)
             }
+            "--budget-tokens" => {
+                budget_tokens = Some(
+                    next_val(args, &mut i, "--budget-tokens")?
+                        .parse::<usize>()
+                        .map_err(|_| "invalid --budget-tokens integer".to_owned())?,
+                );
+            }
+            "--passthrough" => passthrough = true,
+            "--min-score" => {
+                let raw = next_val(args, &mut i, "--min-score")?;
+                let val: f64 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --min-score float '{raw}'"))?;
+                let q16 = if val <= 1.0 {
+                    (val.clamp(0.0, 1.0) * 65_536.0).round() as u32
+                } else {
+                    (val.clamp(0.0, 65_536.0)).round() as u32
+                };
+                min_score_q16 = Some(q16);
+            }
+            "--compact-context" => compact_context = true,
             "--json" => json_output = true,
             arg if arg.starts_with('-') => {
                 return Err(format!("unknown option '{arg}' for 'search'"));
@@ -803,11 +829,33 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     let resp = search_packs_with_kernels(&mounts, &params, simd_search_kernels())
         .map_err(|e| e.to_string())?;
 
+    let packed = pack_search_hits(
+        &resp,
+        &BudgetPackConfig {
+            budget_tokens,
+            passthrough,
+            min_score_q16,
+            dedup_session: false,
+        },
+        None,
+    );
+
+    if compact_context && !json_output {
+        if !packed.packed_context.is_empty() {
+            print!("{}", packed.packed_context);
+        }
+        return Ok(());
+    }
+
     if json_output {
         print!("{{\"query\":\"{}\",", escape_json(&query));
         print!(
-            "\"has_identifiers\":{},\"live_candidates\":{},\"l2_fallback\":{},",
-            resp.has_identifiers, resp.live_candidate_count, resp.should_fallback_to_l2
+            "\"has_identifiers\":{},\"live_candidates\":{},\"l2_fallback\":{},\"passthrough\":{},\"packed_tokens\":{},",
+            resp.has_identifiers,
+            resp.live_candidate_count,
+            resp.should_fallback_to_l2,
+            packed.passthrough_triggered,
+            packed.packed_tokens,
         );
         if let Some(ref hints) = resolved_hints {
             let suggested: Vec<String> = hints
@@ -824,8 +872,12 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
             resp.timings.stage3_us,
             resp.timings.total_us
         );
-        print!("\"hits\":[");
-        for (idx, h) in resp.hits.iter().enumerate() {
+        print!(
+            "\"packed_context\":\"{}\",\"hits\":[",
+            escape_json(&packed.packed_context)
+        );
+        for (idx, ph) in packed.hits.iter().enumerate() {
+            let h = &ph.hit;
             if idx > 0 {
                 print!(",");
             }
@@ -847,7 +899,7 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                 escape_json(&h.meta.doc_type),
                 escape_json(&h.meta.scope_tag),
             );
-            if let Some(ref body) = h.body {
+            if let Some(ref body) = ph.trimmed_body {
                 print!(",\"body\":\"{}\"", escape_json(body));
             }
             print!("}}");
@@ -855,11 +907,13 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
         println!("]}}");
     } else {
         println!(
-            "QUERY: \"{}\" (ident_mode={}, candidates={}, l2_fallback={}, total={:.3} ms [s1={}us s2={}us s3={}us])",
+            "QUERY: \"{}\" (ident_mode={}, candidates={}, l2_fallback={}, passthrough={}, packed_tokens={}, total={:.3} ms [s1={}us s2={}us s3={}us])",
             query,
             resp.has_identifiers,
             resp.live_candidate_count,
             resp.should_fallback_to_l2,
+            packed.passthrough_triggered,
+            packed.packed_tokens,
             (resp.timings.total_us as f64) / 1000.0,
             resp.timings.stage1_us,
             resp.timings.stage2_us,
@@ -873,7 +927,8 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                 hints.detected_packages.len()
             );
         }
-        for (idx, h) in resp.hits.iter().enumerate() {
+        for (idx, ph) in packed.hits.iter().enumerate() {
+            let h = &ph.hit;
             let full_url = if h.meta.anchor.is_empty() {
                 h.meta.url.clone()
             } else {
@@ -892,7 +947,7 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                 h.meta.doc_type,
             );
             println!("      {full_url}");
-            if let Some(ref body) = h.body {
+            if let Some(ref body) = ph.trimmed_body {
                 let preview: String = body
                     .lines()
                     .take(2)
