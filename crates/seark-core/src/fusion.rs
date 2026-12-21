@@ -52,18 +52,26 @@ pub struct FusionWeightsQ16 {
 }
 
 impl FusionWeightsQ16 {
-    /// Natural-language query weights: 0.55 dense, 0.40 sparse, 0.00 ident, 0.05 fresh.
+    /// Pure Impact-BM25F/BM25+ lexical query weights: 0.00 dense, 1.00 sparse, 0.00 ident, 0.00 fresh.
+    pub const BM25_ONLY: Self = Self {
+        alpha: 0,
+        beta: 65_536,
+        gamma: 0,
+        delta: 0,
+    };
+
+    /// Natural-language query weights: 0.250 dense, 0.700 Impact-BM25F+, 0.000 ident, 0.050 fresh.
     pub const NATURAL_QUERY: Self = Self {
-        alpha: 36_045,
-        beta: 26_214,
+        alpha: 16_384,
+        beta: 45_875,
         gamma: 0,
         delta: 3_277,
     };
 
-    /// Identifier-bearing query weights: 0.30 dense, 0.25 sparse, 0.40 ident, 0.05 fresh.
+    /// Identifier-bearing query weights: 0.100 dense, 0.450 Impact-BM25F+, 0.400 ident, 0.050 fresh.
     pub const IDENT_QUERY: Self = Self {
-        alpha: 19_661,
-        beta: 16_384,
+        alpha: 6_554,
+        beta: 29_491,
         gamma: 26_214,
         delta: 3_277,
     };
@@ -218,10 +226,13 @@ pub struct ScoredCandidate {
     pub sparse_q16: ScoreQ16,
     pub ident_q16: ScoreQ16,
     pub fresh_q16: ScoreQ16,
+    /// Exact 64-bit Impact-BM25F+ dot product used to break Q0.16 quantization ties cleanly.
+    pub sparse_raw: u64,
 }
 
-/// Sorts deterministically by `score_q16` DESC then `(pack_id_hash, gen_id, local_doc_id)` ASC,
-/// keeps at most `max_per_url` occurrences per `doc_key_hash`, and truncates to `top_k`.
+/// Sorts deterministically by `score_q16` DESC, then `sparse_raw` DESC, then
+/// `(pack_id_hash, gen_id, local_doc_id)` ASC, keeps at most `max_per_url`
+/// occurrences per `doc_key_hash`, and truncates to `top_k`.
 pub fn dedup_top_k_by_url(
     mut candidates: Vec<ScoredCandidate>,
     top_k: usize,
@@ -234,13 +245,16 @@ pub fn dedup_top_k_by_url(
     candidates.sort_by(|a, b| {
         let da = a.doc.get();
         let db = b.doc.get();
-        b.score_q16.cmp(&a.score_q16).then_with(|| {
-            (a.pack_id_hash, da.gen_id, da.local_doc_id).cmp(&(
-                b.pack_id_hash,
-                db.gen_id,
-                db.local_doc_id,
-            ))
-        })
+        b.score_q16
+            .cmp(&a.score_q16)
+            .then_with(|| b.sparse_raw.cmp(&a.sparse_raw))
+            .then_with(|| {
+                (a.pack_id_hash, da.gen_id, da.local_doc_id).cmp(&(
+                    b.pack_id_hash,
+                    db.gen_id,
+                    db.local_doc_id,
+                ))
+            })
     });
 
     let mut counts: HashMap<u64, usize> = HashMap::new();
@@ -279,6 +293,7 @@ mod kani_proofs {
         kani::assume(fr <= ScoreQ16::MAX_RAW);
 
         for w in [
+            FusionWeightsQ16::BM25_ONLY,
             FusionWeightsQ16::NATURAL_QUERY,
             FusionWeightsQ16::IDENT_QUERY,
         ] {
@@ -365,11 +380,19 @@ mod tests {
             sparse_q16: ScoreQ16::ZERO,
             ident_q16: ScoreQ16::ZERO,
             fresh_q16: ScoreQ16::ZERO,
+            sparse_raw: 0,
         }
     }
 
     #[test]
     fn weights_sum_to_one() {
+        assert_eq!(
+            FusionWeightsQ16::BM25_ONLY.alpha()
+                + FusionWeightsQ16::BM25_ONLY.beta()
+                + FusionWeightsQ16::BM25_ONLY.gamma()
+                + FusionWeightsQ16::BM25_ONLY.delta(),
+            ScoreQ16::MAX_RAW
+        );
         assert_eq!(
             FusionWeightsQ16::NATURAL_QUERY.alpha()
                 + FusionWeightsQ16::NATURAL_QUERY.beta()

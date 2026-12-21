@@ -29,14 +29,15 @@ use seark_core::l0_memory::{
     DEFAULT_PROMOTE_MIN_HITS, MemoryEntryInput, is_l0_memory_hit, merge_l0_and_l1_responses,
 };
 use seark_core::l1_engine::{
-    PackMount, SearchKernels, SearchParams, SearchResponse, SearchTimings, default_dense_adc,
-    search_packs_with_kernels,
+    PackMount, RankerMode, SearchKernels, SearchParams, SearchResponse, SearchTimings,
+    default_dense_adc, search_packs_with_ranker,
 };
 use seark_core::l2_aggregator::{L2Mode, L2TimeRange, is_l2_web_hit, merge_local_and_l2_responses};
 use seark_core::rabitq::{encode_rabitq_doc, encode_sq4_doc};
 use seark_core::section_codec::{
-    DocMetaInput, build_body_section, build_ident_section, build_metadata_section,
-    build_sparse_section, encode_text_dense_f32, pack_binary1b_from_f32, tokenize_sparse_terms,
+    DocMetaInput, DocSparseFields, MetaSectionView, build_body_section, build_ident_section,
+    build_metadata_section, build_sparse_section, decode_body_chunk, encode_text_dense_f32,
+    pack_binary1b_from_f32, tokenize_bm25f_corpus,
 };
 use seark_core::srk_format::{DenseQuant, SectionKind, SrkFlags, SrkView};
 use seark_core::srk_writer::{SrkBuilder, SrkPackMeta, SrkSectionInput, encode_tombstone_bitset};
@@ -159,12 +160,13 @@ fn run(args: &[String]) -> Result<(), String> {
             let sub = args.get(1).map(String::as_str).unwrap_or("");
             match sub {
                 "build" => cmd_pack_build(&args[2..]),
+                "reindex" => cmd_pack_reindex(&args[2..]),
                 "tombstones" => cmd_pack_tombstones(&args[2..]),
                 "compact" => cmd_pack_compact(&args[2..]),
                 "upsert-tombstones" => cmd_pack_upsert_tombstones(&args[2..]),
                 "sign-catalog" => cmd_pack_sign_catalog(&args[2..]),
                 _ => Err(
-                    "usage: seark pack <build|tombstones|compact|upsert-tombstones|sign-catalog> [options]"
+                    "usage: seark pack <build|reindex|tombstones|compact|upsert-tombstones|sign-catalog> [options]"
                         .to_owned(),
                 ),
             }
@@ -192,18 +194,19 @@ USAGE:
     seark registry [list] [--registry <url_or_dir>] [--store <store_dir>] [--pubkey <RWQ...|64hex>] [--allow-unsigned] [--json]
     seark sync [<pack_id>...] [--pack <id>...] [--registry <url_or_dir>] [--store <store_dir>] [--pubkey <RWQ...|64hex>] [--require-signature] [--allow-unsigned] [--auto-compact] [--json]
     seark workspace <sync|status> [--workspace-dir <dir>] [--store <store_dir>] [--pack-id <id>] [--scope-tag <tag>] [--force-rebuild] [--force-compact] [--force-hash] [--json]
-    seark search <query> [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--memory <file.smem> | --no-memory] [--workspace-code] [--l2 <off|auto|always>] [--l2-providers <csv>] [--l2-timeout-ms <ms>] [--l2-time-range <any|day|week|month|year>] [--l2-json-url <url>] [--l2-cache-memory] [--top-k 5] [--max-per-url 2] [--scope <tag>] [--prefer-scope <tag>] [--workspace-hints [--workspace-dir <dir>]] [--budget-tokens <N>] [--passthrough] [--min-score <0.0..1.0>] [--compact-context] [--json]
+    seark search <query> [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--ranker <hybrid|bm25>] [--memory <file.smem> | --no-memory] [--workspace-code] [--l2 <off|auto|always>] [--l2-providers <csv>] [--l2-timeout-ms <ms>] [--l2-time-range <any|day|week|month|year>] [--l2-json-url <url>] [--l2-cache-memory] [--top-k 5] [--max-per-url 2] [--scope <tag>] [--prefer-scope <tag>] [--workspace-hints [--workspace-dir <dir>]] [--budget-tokens <N>] [--passthrough] [--min-score <0.0..1.0>] [--compact-context] [--json]
     seark l2 <status|search> [<query>] [--providers <csv>] [--timeout-ms <ms>] [--time-range <any|day|week|month|year>] [--custom-json-url <url>] [--top-k 5] [--budget-tokens <N>] [--save-memory] [--compact-context] [--json]
     seark memory <save|list|delete|gc|promote> [options]
     seark mcp [--stdio | --http 127.0.0.1:29484] [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--memory <file.smem> | --no-memory] [--workspace-code] [--workspace-hints [--workspace-dir <dir>]] [--l2 <off|auto|always>] [--l2-providers <csv>] [--l2-timeout-ms <ms>] [--l2-json-url <url>] [--offline]
     seark fetch <url> [--anchor <id>] [--max-chars 4000] [--ignore-robots] [--json]
     seark pack build (--input <dir> | --rustdoc-html <dir>) --out <file.srk> [--mode embed_url_only|full_text] [--quant rabitq|binary1b] [--fine-sq4] [--gen-id 0] [--pack-id <name>] [--scope-tag <tag>] [--url-prefix <url>] [--max-files <N>] [--max-chunks <N>] [--dense-dim 512] [--tombstones-out <tombstones.bin>]
+    seark pack reindex <in.srk> --out <out.srk> [--json]
     seark pack tombstones --pack-id <name> --seq <u64> --spec <gen:num_docs:id1,id2;...> --out <tombstones.bin>
     seark pack compact <base.srk> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] --out <new_base.srk> [--if-needed] [--no-upsert-dedup] [--json]
     seark pack upsert-tombstones <base.srk> [--delta <delta.srk>...] [--tombstones <prev.bin>] [--seq <u64>] --out <tombstones.bin>
     seark pack sign-catalog --seed-hex <64hex> [--key-id <8chars>] [--comment <text>] --in <catalog.toml> --out <catalog.toml.minisig>
     seark verify <base.srk> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--json]
-    seark bench <base.srk> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--iters 3] [--json]
+    seark bench [<base.srk> | --scale-docs <N>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--ranker <hybrid|bm25>] [--suite <en28|multilingual40>] [--compare-bm25] [--dense-dim <64..4096>] [--iters 3] [--json]
 
 OPTIONS:
     -h, --help       Print help information
@@ -386,25 +389,18 @@ fn cmd_pack_build(args: &[String]) -> Result<(), String> {
     } else {
         Vec::new()
     };
-    let mut sparse_docs = Vec::with_capacity(chunks.len());
     let mut ident_texts = Vec::with_capacity(chunks.len());
+    let mut bm25f_fields = Vec::with_capacity(chunks.len());
     let mut meta_inputs = Vec::with_capacity(chunks.len());
 
     for c in &chunks {
-        let indexable = format!("{} {} {}", c.title, c.breadcrumb, c.body_text);
-        let emb = encode_text_dense_f32(&indexable, dim_usize);
-        match quant {
-            DenseQuant::RaBitQ => dense_coarse_payload.extend_from_slice(&encode_rabitq_doc(&emb)),
-            DenseQuant::Binary1b => {
-                dense_coarse_payload.extend_from_slice(&pack_binary1b_from_f32(&emb))
-            }
-            _ => unreachable!(),
-        }
-        if fine_sq4 {
-            dense_fine_payload.extend_from_slice(&encode_sq4_doc(&emb));
-        }
-        sparse_docs.push(tokenize_sparse_terms(&indexable));
-        ident_texts.push(indexable);
+        ident_texts.push(format!("{} {} {}", c.title, c.breadcrumb, c.body_text));
+        bm25f_fields.push(DocSparseFields {
+            title: &c.title,
+            anchor: &c.anchor,
+            breadcrumb: &c.breadcrumb,
+            body: &c.body_text,
+        });
         meta_inputs.push(DocMetaInput {
             url: c.url.clone(),
             anchor: c.anchor.clone(),
@@ -416,6 +412,69 @@ fn cmd_pack_build(args: &[String]) -> Result<(), String> {
         });
     }
 
+    let n_threads = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1)
+        .min(16);
+    if chunks.len() >= 512 && n_threads > 1 {
+        let batch = ident_texts.len().div_ceil(n_threads);
+        let encoded_batches: Vec<(Vec<u8>, Vec<u8>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = ident_texts
+                .chunks(batch)
+                .map(|slice| {
+                    s.spawn(move || {
+                        let mut c_buf = Vec::with_capacity(slice.len() * coarse_stride);
+                        let mut f_buf = if fine_sq4 {
+                            Vec::with_capacity(slice.len() * (4 + dim_usize / 2))
+                        } else {
+                            Vec::new()
+                        };
+                        for txt in slice {
+                            let emb = encode_text_dense_f32(txt, dim_usize);
+                            match quant {
+                                DenseQuant::RaBitQ => {
+                                    c_buf.extend_from_slice(&encode_rabitq_doc(&emb))
+                                }
+                                DenseQuant::Binary1b => {
+                                    c_buf.extend_from_slice(&pack_binary1b_from_f32(&emb))
+                                }
+                                _ => unreachable!(),
+                            }
+                            if fine_sq4 {
+                                f_buf.extend_from_slice(&encode_sq4_doc(&emb));
+                            }
+                        }
+                        (c_buf, f_buf)
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        for (c_part, f_part) in encoded_batches {
+            dense_coarse_payload.extend_from_slice(&c_part);
+            if fine_sq4 {
+                dense_fine_payload.extend_from_slice(&f_part);
+            }
+        }
+    } else {
+        for txt in &ident_texts {
+            let emb = encode_text_dense_f32(txt, dim_usize);
+            match quant {
+                DenseQuant::RaBitQ => {
+                    dense_coarse_payload.extend_from_slice(&encode_rabitq_doc(&emb))
+                }
+                DenseQuant::Binary1b => {
+                    dense_coarse_payload.extend_from_slice(&pack_binary1b_from_f32(&emb))
+                }
+                _ => unreachable!(),
+            }
+            if fine_sq4 {
+                dense_fine_payload.extend_from_slice(&encode_sq4_doc(&emb));
+            }
+        }
+    }
+
+    let sparse_docs = tokenize_bm25f_corpus(&bm25f_fields);
     let sparse_payload = build_sparse_section(&sparse_docs);
     let ident_refs: Vec<&str> = ident_texts.iter().map(String::as_str).collect();
     let (ident_elem_count, ident_payload) = build_ident_section(&ident_refs);
@@ -714,11 +773,17 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     let mut l2_time_range = L2TimeRange::Any;
     let mut l2_json_url_opt: Option<String> = None;
     let mut l2_cache_memory = false;
+    let mut ranker_mode = RankerMode::Hybrid;
     let mut json_output = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--ranker" => {
+                let raw = next_val(args, &mut i, "--ranker")?;
+                ranker_mode = RankerMode::parse(raw)
+                    .ok_or_else(|| format!("invalid --ranker '{raw}' (expected hybrid or bm25)"))?;
+            }
             "--packs" | "--pack" => {
                 let raw = next_val(args, &mut i, "--packs")?;
                 for p in raw.split(',').filter(|s| !s.trim().is_empty()) {
@@ -953,7 +1018,7 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
             timings: SearchTimings::default(),
         }
     } else {
-        search_packs_with_kernels(&mounts, &params, simd_search_kernels())
+        search_packs_with_ranker(&mounts, &params, simd_search_kernels(), ranker_mode)
             .map_err(|e| e.to_string())?
     };
 
@@ -1153,11 +1218,316 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_pack_reindex(args: &[String]) -> Result<(), String> {
+    let mut in_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => out_path = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
+            "--json" => json_output = true,
+            arg if arg.starts_with('-') => {
+                return Err(format!("unknown option '{arg}' for 'pack reindex'"));
+            }
+            p => {
+                if in_path.is_some() {
+                    return Err("only one <in.srk> positional argument is allowed".to_owned());
+                }
+                in_path = Some(PathBuf::from(p));
+            }
+        }
+        i += 1;
+    }
+
+    let in_path = in_path.ok_or_else(|| "missing required <in.srk>".to_owned())?;
+    let out_path = out_path.ok_or_else(|| "missing required --out <out.srk>".to_owned())?;
+
+    let t0 = std::time::Instant::now();
+    let raw_bytes =
+        fs::read(&in_path).map_err(|e| format!("failed to read '{}': {e}", in_path.display()))?;
+    let view =
+        SrkView::parse(&raw_bytes).map_err(|e| format!("input SRK verification failed: {e}"))?;
+    let hdr = view.header();
+    let num_docs = hdr.num_docs;
+
+    let meta_sec = view
+        .section_slice(SectionKind::CompactMetadata)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "input .srk lacks CompactMetadata section".to_owned())?;
+    let body_sec = view
+        .section_slice(SectionKind::BodyChunks)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "input .srk lacks BodyChunks section (full_text required)".to_owned())?;
+    let meta_view = MetaSectionView::parse(meta_sec).map_err(|e| e.to_string())?;
+
+    let mut metas = Vec::with_capacity(num_docs as usize);
+    let mut bodies = Vec::with_capacity(num_docs as usize);
+    for doc_id in 0..num_docs {
+        metas.push(
+            meta_view
+                .decode_doc_meta(doc_id)
+                .map_err(|e| format!("failed to decode meta doc {doc_id}: {e}"))?,
+        );
+        bodies.push(
+            decode_body_chunk(body_sec, doc_id)
+                .map_err(|e| format!("failed to decode body doc {doc_id}: {e}"))?,
+        );
+    }
+
+    let fields: Vec<DocSparseFields<'_>> = metas
+        .iter()
+        .zip(bodies.iter())
+        .map(|(m, b)| DocSparseFields {
+            title: &m.title,
+            anchor: &m.anchor,
+            breadcrumb: &m.breadcrumb,
+            body: b,
+        })
+        .collect();
+    let sparse_docs = tokenize_bm25f_corpus(&fields);
+    let sparse_payload = build_sparse_section(&sparse_docs);
+
+    let mut sections = Vec::new();
+    for entry in view.sections() {
+        if entry.kind == SectionKind::SparseInverted {
+            sections.push(SrkSectionInput {
+                kind: SectionKind::SparseInverted,
+                flags: 0,
+                elem_count: u64::from(num_docs),
+                payload: sparse_payload.clone(),
+            });
+        } else if let Some(sl) = view.section_slice(entry.kind).map_err(|e| e.to_string())? {
+            sections.push(SrkSectionInput {
+                kind: entry.kind,
+                flags: entry.flags,
+                elem_count: entry.elem_count,
+                payload: sl.as_bytes().to_vec(),
+            });
+        }
+    }
+
+    let srk_bytes = SrkBuilder::build_pack(
+        &SrkPackMeta {
+            flags: hdr.flags,
+            num_docs: hdr.num_docs,
+            dense_dim: hdr.dense_dim,
+            dense_quant: hdr.dense_quant,
+            model_id_hash: hdr.model_id_hash,
+            generation_id: hdr.generation_id,
+            pack_id_hash: hdr.pack_id_hash,
+        },
+        sections,
+    )
+    .map_err(|e| format!("failed to rebuild reindexed SRK: {e}"))?;
+
+    let _ = SrkView::parse(&srk_bytes)
+        .map_err(|e| format!("reindexed SRK self-verification failed: {e}"))?;
+    write_file_with_parents(&out_path, &srk_bytes)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if json_output {
+        println!(
+            "{{\"docs\":{},\"bytes\":{},\"elapsed_ms\":{:.2},\"out\":\"{}\"}}",
+            num_docs,
+            srk_bytes.len(),
+            elapsed_ms,
+            escape_json(&out_path.display().to_string())
+        );
+    } else {
+        println!(
+            "REINDEXED BM25F+ '{}' -> '{}' (docs={}, bytes={}, elapsed={:.2} ms)",
+            in_path.display(),
+            out_path.display(),
+            num_docs,
+            srk_bytes.len(),
+            elapsed_ms
+        );
+    }
+    Ok(())
+}
+
+fn build_scale_benchmark_srk(
+    docs: &[eval_bench::ScaleDocSpec],
+    dense_dim: u16,
+    now_days: u16,
+) -> Result<Vec<u8>, String> {
+    let num_docs =
+        u32::try_from(docs.len()).map_err(|_| "scale doc count exceeds u32::MAX".to_owned())?;
+    let dim_usize = usize::from(dense_dim);
+    let coarse_stride = dim_usize / 8;
+    let flags = SrkFlags::from_bits(SrkFlags::UNIT_NORM_DENSE | SrkFlags::HAS_BODY_CHUNKS)
+        .ok_or_else(|| "invalid SrkFlags".to_owned())?;
+
+    let tombstone_payload =
+        encode_tombstone_bitset(num_docs, &[]).map_err(|e| format!("tombstone err: {e}"))?;
+
+    let mut ident_texts = Vec::with_capacity(docs.len());
+    let mut bm25f_fields = Vec::with_capacity(docs.len());
+    let mut meta_inputs = Vec::with_capacity(docs.len());
+    let mut body_refs = Vec::with_capacity(docs.len());
+
+    for d in docs {
+        ident_texts.push(format!("{} {} {}", d.title, d.breadcrumb, d.body_text));
+        bm25f_fields.push(DocSparseFields {
+            title: &d.title,
+            anchor: &d.anchor,
+            breadcrumb: &d.breadcrumb,
+            body: &d.body_text,
+        });
+        meta_inputs.push(DocMetaInput {
+            url: d.url.clone(),
+            anchor: d.anchor.clone(),
+            title: d.title.clone(),
+            breadcrumb: d.breadcrumb.clone(),
+            doc_type: d.doc_type.to_owned(),
+            updated_epoch_days: now_days,
+            scope_tag: "scale-bench".to_owned(),
+        });
+        body_refs.push(d.body_text.as_str());
+    }
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1)
+        .min(16);
+    let mut dense_coarse_payload = Vec::with_capacity(docs.len() * coarse_stride);
+    let batch = ident_texts.len().div_ceil(n_threads.max(1));
+    let parts: Vec<Vec<u8>> = std::thread::scope(|s| {
+        let handles: Vec<_> = ident_texts
+            .chunks(batch)
+            .map(|slice| {
+                s.spawn(move || {
+                    let mut buf = Vec::with_capacity(slice.len() * coarse_stride);
+                    for txt in slice {
+                        let emb = encode_text_dense_f32(txt, dim_usize);
+                        buf.extend_from_slice(&pack_binary1b_from_f32(&emb));
+                    }
+                    buf
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    for p in parts {
+        dense_coarse_payload.extend_from_slice(&p);
+    }
+
+    let sparse_docs = tokenize_bm25f_corpus(&bm25f_fields);
+    let sparse_payload = build_sparse_section(&sparse_docs);
+    let ident_refs: Vec<&str> = ident_texts.iter().map(String::as_str).collect();
+    let (ident_elem_count, ident_payload) = build_ident_section(&ident_refs);
+    let meta_payload = build_metadata_section(&meta_inputs);
+    let body_payload = build_body_section(&body_refs);
+
+    SrkBuilder::build_pack(
+        &SrkPackMeta {
+            flags,
+            num_docs,
+            dense_dim,
+            dense_quant: DenseQuant::Binary1b,
+            model_id_hash: xxh3_64(DEFAULT_MODEL_ID.as_bytes()),
+            generation_id: 0,
+            pack_id_hash: xxh3_64(b"scale-multilingual-bench"),
+        },
+        vec![
+            SrkSectionInput {
+                kind: SectionKind::TombstoneBitset,
+                flags: 0,
+                elem_count: u64::from(num_docs),
+                payload: tombstone_payload,
+            },
+            SrkSectionInput {
+                kind: SectionKind::DenseCoarse,
+                flags: 0,
+                elem_count: u64::from(num_docs),
+                payload: dense_coarse_payload,
+            },
+            SrkSectionInput {
+                kind: SectionKind::SparseInverted,
+                flags: 0,
+                elem_count: u64::from(num_docs),
+                payload: sparse_payload,
+            },
+            SrkSectionInput {
+                kind: SectionKind::IdentifierInverted,
+                flags: 0,
+                elem_count: ident_elem_count,
+                payload: ident_payload,
+            },
+            SrkSectionInput {
+                kind: SectionKind::CompactMetadata,
+                flags: 0,
+                elem_count: u64::from(num_docs),
+                payload: meta_payload,
+            },
+            SrkSectionInput {
+                kind: SectionKind::BodyChunks,
+                flags: 0,
+                elem_count: u64::from(num_docs),
+                payload: body_payload,
+            },
+        ],
+    )
+    .map_err(|e| format!("failed to build scale benchmark SRK: {e}"))
+}
+
+fn extract_live_docs_for_reference_bm25(
+    mount: &PackMount<'_>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for srk in &mount.generations {
+        let hdr = srk.header();
+        let gen_id = hdr.generation_id;
+        let Some(meta_sec) = srk
+            .section_slice(SectionKind::CompactMetadata)
+            .map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+        let body_sec_opt = srk
+            .section_slice(SectionKind::BodyChunks)
+            .map_err(|e| e.to_string())?;
+        let mv = MetaSectionView::parse(meta_sec).map_err(|e| e.to_string())?;
+        for doc_id in 0..hdr.num_docs {
+            if mount.tombstones.is_deleted(seark_core::tombstone::DocRef {
+                gen_id,
+                local_doc_id: doc_id,
+            }) {
+                continue;
+            }
+            let meta = mv.decode_doc_meta(doc_id).map_err(|e| e.to_string())?;
+            let body = if let Some(bsec) = body_sec_opt {
+                decode_body_chunk(bsec, doc_id).map_err(|e| e.to_string())?
+            } else {
+                String::new()
+            };
+            let full_url = if meta.anchor.is_empty() {
+                meta.url.clone()
+            } else {
+                format!("{}#{}", meta.url, meta.anchor)
+            };
+            let flat_text = format!(
+                "{} {} {} {}",
+                meta.title, meta.anchor, meta.breadcrumb, body
+            );
+            out.push((full_url, flat_text));
+        }
+    }
+    Ok(out)
+}
+
 fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut base_path: Option<PathBuf> = None;
     let mut delta_paths: Vec<PathBuf> = Vec::new();
     let mut tombstones_path: Option<PathBuf> = None;
     let mut iters: usize = 3;
+    let mut ranker_mode = RankerMode::Hybrid;
+    let mut suite_name = String::from("en28");
+    let mut compare_bm25 = false;
+    let mut scale_docs_opt: Option<usize> = None;
+    let mut scale_dense_dim: u16 = 128;
     let mut json_output = false;
 
     let mut i = 0;
@@ -1173,6 +1543,31 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                     .map_err(|_| "invalid --iters integer".to_owned())?
                     .max(1);
             }
+            "--ranker" => {
+                let raw = next_val(args, &mut i, "--ranker")?;
+                ranker_mode = RankerMode::parse(raw)
+                    .ok_or_else(|| format!("invalid --ranker '{raw}' (expected hybrid or bm25)"))?;
+            }
+            "--suite" => {
+                suite_name = next_val(args, &mut i, "--suite")?.to_owned();
+            }
+            "--compare-bm25" => compare_bm25 = true,
+            "--scale-docs" => {
+                scale_docs_opt = Some(
+                    next_val(args, &mut i, "--scale-docs")?
+                        .parse::<usize>()
+                        .map_err(|_| "invalid --scale-docs integer".to_owned())?
+                        .max(200),
+                );
+            }
+            "--dense-dim" => {
+                scale_dense_dim = next_val(args, &mut i, "--dense-dim")?
+                    .parse::<u16>()
+                    .map_err(|_| "invalid --dense-dim integer".to_owned())?;
+                if !(64..=4096).contains(&scale_dense_dim) || !scale_dense_dim.is_multiple_of(64) {
+                    return Err("--dense-dim must be a multiple of 64 in 64..=4096".to_owned());
+                }
+            }
             "--json" => json_output = true,
             arg if arg.starts_with('-') => {
                 return Err(format!("unknown option '{arg}' for 'bench'"));
@@ -1187,84 +1582,214 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let base_path = base_path.ok_or_else(|| "missing required <base.srk> path".to_owned())?;
-    let bundle =
-        VerifiedPackBundle::open_fast_mount(&base_path, &delta_paths, tombstones_path.as_deref())
-            .map_err(|e| e.to_string())?;
-    let mount = mount_bundle_view(&bundle)?;
-    let mounts = [mount];
-    let kernels = simd_search_kernels();
     let now_days = current_epoch_days();
+    let mut temp_scale_file: Option<PathBuf> = None;
+    let mut scale_build_ms: Option<f64> = None;
 
-    let base_suite = eval_bench::canonical_rust_stdlib_queries();
-    let mut expanded_suite = Vec::with_capacity(base_suite.len() * iters);
-    for _ in 0..iters {
-        expanded_suite.extend_from_slice(&base_suite);
-    }
-
-    // Warm-up single query on OS page cache.
-    let warm_params = SearchParams {
-        query: base_suite[0].query.to_owned(),
-        top_k: 10,
-        max_per_url: 2,
-        now_epoch_days: now_days,
-        hard_scope_tag: None,
-        preferred_scope_tag: None,
-    };
-    let _ = search_packs_with_kernels(&mounts, &warm_params, kernels);
-
-    let metrics = eval_bench::compute_eval_metrics(&expanded_suite, |q| {
-        let params = SearchParams {
-            query: q.to_owned(),
-            top_k: 10,
-            max_per_url: 2,
-            now_epoch_days: now_days,
-            hard_scope_tag: None,
-            preferred_scope_tag: None,
-        };
-        match search_packs_with_kernels(&mounts, &params, kernels) {
-            Ok(resp) => resp
-                .hits
-                .into_iter()
-                .map(|h| {
-                    if h.meta.anchor.is_empty() {
-                        h.meta.url
-                    } else {
-                        format!("{}#{}", h.meta.url, h.meta.anchor)
-                    }
-                })
-                .collect(),
-            Err(_) => Vec::new(),
-        }
-    });
-
-    let rep = bundle.report();
-    if json_output {
-        println!(
-            "{{\"live_docs\":{},\"mount_verify_ms\":{:.3},\"queries\":{},\"hit_at_1\":{:.4},\"hit_at_3\":{:.4},\"hit_at_5\":{:.4},\"mrr_at_10\":{:.4},\"p50_us\":{},\"p95_us\":{},\"p99_us\":{},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3}}}",
-            rep.live_docs,
-            (rep.elapsed_micros as f64) / 1000.0,
-            metrics.total_queries,
-            metrics.hit_at_1,
-            metrics.hit_at_3,
-            metrics.hit_at_5,
-            metrics.mrr_at_10,
-            metrics.p50_us,
-            metrics.p95_us,
-            metrics.p99_us,
-            metrics.p50_ms,
-            metrics.p95_ms,
-            metrics.p99_ms,
-        );
+    let (effective_base_path, base_suite) = if let Some(n_docs) = scale_docs_opt {
+        let t_build = std::time::Instant::now();
+        let (docs, scale_queries) = eval_bench::generate_multilingual_scale_corpus(n_docs);
+        let srk_bytes = build_scale_benchmark_srk(&docs, scale_dense_dim, now_days)?;
+        let tmp_path = env::temp_dir().join(format!(
+            "seark-scale-bench-{}-{}.srk",
+            n_docs,
+            std::process::id()
+        ));
+        fs::write(&tmp_path, &srk_bytes)
+            .map_err(|e| format!("failed to write temporary scale .srk: {e}"))?;
+        scale_build_ms = Some(t_build.elapsed().as_secs_f64() * 1000.0);
+        temp_scale_file = Some(tmp_path.clone());
+        (tmp_path, scale_queries)
     } else {
-        println!(
-            "BENCH OK (live_docs={}, mount_verify={:.3} ms): {}",
-            rep.live_docs,
-            (rep.elapsed_micros as f64) / 1000.0,
-            eval_bench::format_metrics_report(&metrics)
-        );
+        let bp = base_path.ok_or_else(|| {
+            "missing required <base.srk> path (or pass --scale-docs <N>)".to_owned()
+        })?;
+        let suite = match suite_name.as_str() {
+            "en28" | "canonical" => eval_bench::canonical_rust_stdlib_queries(),
+            "multilingual40" | "multilingual" | "all" => {
+                eval_bench::multilingual_rust_stdlib_queries()
+            }
+            other => {
+                return Err(format!(
+                    "unknown --suite '{other}' (expected en28 or multilingual40)"
+                ));
+            }
+        };
+        (bp, suite)
+    };
+
+    let pack_bytes = fs::metadata(&effective_base_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    let result = (|| -> Result<(), String> {
+        let bundle = VerifiedPackBundle::open_fast_mount(
+            &effective_base_path,
+            &delta_paths,
+            tombstones_path.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+        let mount = mount_bundle_view(&bundle)?;
+        let mounts = [mount];
+        let kernels = simd_search_kernels();
+
+        let mut expanded_suite = Vec::with_capacity(base_suite.len() * iters);
+        for _ in 0..iters {
+            expanded_suite.extend_from_slice(&base_suite);
+        }
+
+        let run_seark_mode = |mode: RankerMode| -> eval_bench::EvalMetrics {
+            let warm_params = SearchParams {
+                query: base_suite[0].query.to_owned(),
+                top_k: 10,
+                max_per_url: 2,
+                now_epoch_days: now_days,
+                hard_scope_tag: None,
+                preferred_scope_tag: None,
+            };
+            let _ = search_packs_with_ranker(&mounts, &warm_params, kernels, mode);
+
+            eval_bench::compute_eval_metrics(&expanded_suite, |q| {
+                let params = SearchParams {
+                    query: q.to_owned(),
+                    top_k: 10,
+                    max_per_url: 2,
+                    now_epoch_days: now_days,
+                    hard_scope_tag: None,
+                    preferred_scope_tag: None,
+                };
+                match search_packs_with_ranker(&mounts, &params, kernels, mode) {
+                    Ok(resp) => resp
+                        .hits
+                        .into_iter()
+                        .map(|h| {
+                            if h.meta.anchor.is_empty() {
+                                h.meta.url
+                            } else {
+                                format!("{}#{}", h.meta.url, h.meta.anchor)
+                            }
+                        })
+                        .collect(),
+                    Err(_) => Vec::new(),
+                }
+            })
+        };
+
+        let rep = bundle.report();
+        let bytes_per_doc = if rep.live_docs > 0 {
+            (pack_bytes as f64) / (rep.live_docs as f64)
+        } else {
+            0.0
+        };
+        let pack_mib = (pack_bytes as f64) / (1024.0 * 1024.0);
+
+        if compare_bm25 {
+            let live_docs = extract_live_docs_for_reference_bm25(&mounts[0])?;
+            let okapi = eval_bench::ReferenceOkapiBm25Index::build(&live_docs);
+            let _ = okapi.search_top_k(base_suite[0].query, 10, 2);
+            let m_okapi =
+                eval_bench::compute_eval_metrics(&expanded_suite, |q| okapi.search_top_k(q, 10, 2));
+            let m_bm25 = run_seark_mode(RankerMode::Bm25);
+            let m_hybrid = run_seark_mode(RankerMode::Hybrid);
+
+            let fmt_json_m = |m: &eval_bench::EvalMetrics| -> String {
+                format!(
+                    "{{\"queries\":{},\"hit_at_1\":{:.4},\"hit_at_3\":{:.4},\"hit_at_5\":{:.4},\"mrr_at_10\":{:.4},\"ndcg_at_10\":{:.4},\"p50_us\":{},\"p95_us\":{},\"p99_us\":{},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3}}}",
+                    m.total_queries,
+                    m.hit_at_1,
+                    m.hit_at_3,
+                    m.hit_at_5,
+                    m.mrr_at_10,
+                    m.ndcg_at_10,
+                    m.p50_us,
+                    m.p95_us,
+                    m.p99_us,
+                    m.p50_ms,
+                    m.p95_ms,
+                    m.p99_ms,
+                )
+            };
+
+            if json_output {
+                println!(
+                    "{{\"live_docs\":{},\"pack_bytes\":{},\"pack_mib\":{:.2},\"bytes_per_doc\":{:.1},\"scale_build_ms\":{:.2},\"mount_verify_us\":{},\"mount_verify_ms\":{:.3},\"okapi_bm25_ref\":{},\"seark_bm25\":{},\"seark_hybrid\":{}}}",
+                    rep.live_docs,
+                    pack_bytes,
+                    pack_mib,
+                    bytes_per_doc,
+                    scale_build_ms.unwrap_or(0.0),
+                    rep.elapsed_micros,
+                    (rep.elapsed_micros as f64) / 1000.0,
+                    fmt_json_m(&m_okapi),
+                    fmt_json_m(&m_bm25),
+                    fmt_json_m(&m_hybrid),
+                );
+            } else {
+                println!(
+                    "BENCH HEAD-TO-HEAD (live_docs={}, size={:.2} MiB [{:.1} B/doc], build={:.1} ms, mount_verify={} us [{:.3} ms]):",
+                    rep.live_docs,
+                    pack_mib,
+                    bytes_per_doc,
+                    scale_build_ms.unwrap_or(0.0),
+                    rep.elapsed_micros,
+                    (rep.elapsed_micros as f64) / 1000.0,
+                );
+                println!(
+                    "  [1] okapi_bm25_ref (f64 k1=1.2 b=0.75) : {}",
+                    eval_bench::format_metrics_report(&m_okapi)
+                );
+                println!(
+                    "  [2] seark --ranker bm25   (Zero-Copy)  : {}",
+                    eval_bench::format_metrics_report(&m_bm25)
+                );
+                println!(
+                    "  [3] seark --ranker hybrid (2-Stage)    : {}",
+                    eval_bench::format_metrics_report(&m_hybrid)
+                );
+            }
+        } else {
+            let metrics = run_seark_mode(ranker_mode);
+            if json_output {
+                println!(
+                    "{{\"ranker\":\"{}\",\"live_docs\":{},\"pack_bytes\":{},\"pack_mib\":{:.2},\"bytes_per_doc\":{:.1},\"mount_verify_ms\":{:.3},\"queries\":{},\"hit_at_1\":{:.4},\"hit_at_3\":{:.4},\"hit_at_5\":{:.4},\"mrr_at_10\":{:.4},\"ndcg_at_10\":{:.4},\"p50_us\":{},\"p95_us\":{},\"p99_us\":{},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3}}}",
+                    ranker_mode.as_str(),
+                    rep.live_docs,
+                    pack_bytes,
+                    pack_mib,
+                    bytes_per_doc,
+                    (rep.elapsed_micros as f64) / 1000.0,
+                    metrics.total_queries,
+                    metrics.hit_at_1,
+                    metrics.hit_at_3,
+                    metrics.hit_at_5,
+                    metrics.mrr_at_10,
+                    metrics.ndcg_at_10,
+                    metrics.p50_us,
+                    metrics.p95_us,
+                    metrics.p99_us,
+                    metrics.p50_ms,
+                    metrics.p95_ms,
+                    metrics.p99_ms,
+                );
+            } else {
+                println!(
+                    "BENCH OK (ranker={}, live_docs={}, size={:.2} MiB [{:.1} B/doc], mount_verify={:.3} ms): {}",
+                    ranker_mode.as_str(),
+                    rep.live_docs,
+                    pack_mib,
+                    bytes_per_doc,
+                    (rep.elapsed_micros as f64) / 1000.0,
+                    eval_bench::format_metrics_report(&metrics)
+                );
+            }
+        }
+        Ok(())
+    })();
+
+    if let Some(tmp) = temp_scale_file {
+        let _ = fs::remove_file(tmp);
     }
-    Ok(())
+    result
 }
 
 fn load_store_bundles(

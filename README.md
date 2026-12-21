@@ -17,9 +17,10 @@ seark registry list
 seark sync rust-std
 seark sync seark
 
-# 3. Run 3-channel L1 hybrid search (English or space-free Japanese Katakana cross-script)
+# 3. Run 2-stage L1 hybrid search or pure zero-copy Impact-BM25F+ search (English or space-free Japanese Katakana cross-script)
 seark search "std::vec::Vec::retain"
 seark search "ハッシュマップのエントリ" --packs rust-std
+seark search "hash map key value lookup insert" --packs rust-std --ranker bm25
 seark search "ベクタの要素をリテインする" --packs rust-std --budget-tokens 160 --compact-context
 seark search "全く無関係なカレーライスのレシピ" --packs rust-std --passthrough
 
@@ -65,11 +66,11 @@ Exposed MCP tools (10 verified tools):
 
 | Crate | `unsafe` Policy | Role |
 | :--- | :--- | :--- |
-| `seark-core` | `#![forbid(unsafe_code)]` + Kani P1–P10 (`std`-only) | `.srk` v1 parser & 64B-aligned builder (P1), `tombstones.bin` overlay & `LiveDocRef` witness (P2), Block-Max WAND & zero-copy Sections 4/5/6/7 codecs (P3), Q0.16 fixed-point 3-channel score fusion & `scope_tag_id` filter (P4), strict global-unicast IPv4/IPv6 SSRF guard `ApprovedAddr` & `VerifiedHost` (P5), MCP `SessionApprovedUrl` witness (P6), deterministic token-budget packer & `0`-token passthrough / session-dedup kernel (P7), autonomous L0 working memory `.smem` v1 with Q0.16 TTL decay, `LiveMemoryRef` witness & `.srk` delta promotion (P8), live worktree `.swst` v1 manifest, multi-language symbol chunker, complement tombstone synthesis & gap-free post-compaction remap kernel (P9), opt-in L2 confidence gate, zero-float Q0.16 Weighted RRF consensus kernel & local-provenance URL dedup merger (P10), RFC 8259 JSON codec, zero-dictionary Katakana ↔ ASCII consonant-skeleton cross-script tokenizer, lossless `.srk` compaction, pure-Rust BLAKE3 / CRC32C / XXH3_64 / SHA-512 / RFC 8032 Ed25519 & Minisign, IEEE 754 `f16` RNE, RaBitQ 4-bit LUT ADC & SQ4 fine quantization |
+| `seark-core` | `#![forbid(unsafe_code)]` + Kani P1–P11 (`std`-only) | `.srk` v1 parser & 64B-aligned builder (P1), `tombstones.bin` overlay & `LiveDocRef` witness (P2), zero-copy lazy Block-Max WAND cursor (`ZeroCopySparseCursor`), corpus-calibrated Impact-Quantized BM25F + BM25+ (`quantize_bm25f_impact_q8_kernel`, P11), prefix-streaming LZ77 frame decoder & zero-copy Sections 4/5/6/7 codecs (P3, P11), 2-stage Sparse/Identifier-gated cascade (`RankerMode::Hybrid` & `RankerMode::Bm25`), Q0.16 fixed-point score fusion & `scope_tag_id` filter (P4), strict global-unicast IPv4/IPv6 SSRF guard `ApprovedAddr` & `VerifiedHost` (P5), MCP `SessionApprovedUrl` witness (P6), deterministic token-budget packer & `0`-token passthrough / session-dedup kernel (P7), autonomous L0 working memory `.smem` v1 with Q0.16 TTL decay, `LiveMemoryRef` witness & `.srk` delta promotion (P8), live worktree `.swst` v1 manifest, multi-language symbol chunker, complement tombstone synthesis & gap-free post-compaction remap kernel (P9), opt-in L2 confidence gate, zero-float Q0.16 Weighted RRF consensus kernel & local-provenance URL dedup merger (P10), RFC 8259 JSON codec, zero-dictionary Katakana ↔ ASCII consonant-skeleton cross-script tokenizer, lossless `.srk` compaction, pure-Rust BLAKE3 / CRC32C / XXH3_64 / SHA-512 / RFC 8032 Ed25519 & Minisign, IEEE 754 `f16` RNE, RaBitQ 4-bit LUT ADC & SQ4 fine quantization |
 | `seark-mmap` | Minimal OS FFI (`os-mmap` feature) | Unix `mmap(PROT_READ, MAP_PRIVATE)` and Windows `CreateFileMappingW(PAGE_READONLY)` + `MapViewOfFile(FILE_MAP_COPY)`; `--no-default-features` compiles under `#![forbid(unsafe_code)]` using 64B-aligned `AlignedBuf` |
 | `seark-simd` | Minimal `std::arch` (`simd` feature) | Runtime-dispatched `x86_64` (AVX2 `_mm256_shuffle_epi8` / `_mm256_maddubs_epi16` / POPCNT) and `aarch64` (NEON `vqtbl1q_u8` / `vmull_s8`) kernels bit-identical to `seark_core`; `--no-default-features` compiles under `#![forbid(unsafe_code)]` |
 | `seark-io` | `#![forbid(unsafe_code)]` | Pure-Rust `rustls` (`rustls-rustcrypto` + `webpki-roots`, zero C/OpenSSL) HTTPS transport with explicit `ApprovedAddr` TCP / `VerifiedHost` SNI separation, parallel non-scraping L2 JSON search aggregator (`l2_providers`), Ed25519-verified `seark-registry` + Hugging Face Hub 40-char `hf_rev` sync, `.gitignore`-aware incremental Live Git Worktree 3-Tier LSM synchronizer (`worktree_sync`), atomic `.smem` working-memory store, monotonic `catalog_epoch` anti-rollback, privilege-free 3-OS atomic `ACTIVE_REV` switching, RFC 9309 `robots.txt`, clean-room `rustdoc` HTML ingester, and `--workspace-hints` lockfile resolver |
-| `seark-cli` | `#![forbid(unsafe_code)]` | Single static `seark` binary (`registry`, `sync`, `workspace`, `memory`, `l2`, `search`, `mcp`, `fetch`, `pack build`, `pack compact`, `pack tombstones`, `pack upsert-tombstones`, `pack sign-catalog`, `verify`, `bench`) |
+| `seark-cli` | `#![forbid(unsafe_code)]` | Single static `seark` binary (`registry`, `sync`, `workspace`, `memory`, `l2`, `search`, `mcp`, `fetch`, `pack build`, `pack reindex`, `pack compact`, `pack tombstones`, `pack upsert-tombstones`, `pack sign-catalog`, `verify`, `bench`) |
 
 See [`docs/SPEC.md`](docs/SPEC.md) for the v0.2 Clean-Room Design Specification.
 
@@ -97,16 +98,16 @@ seark pack sign-catalog --seed-hex <64hex> --key-id SEARK001 \
   --in ./catalog.toml --out ./catalog.toml.minisig
 ```
 
-## Measured Performance (Official Rust `std` Corpus, ~63.4k Chunks)
+## Measured Performance (`v0.6.0 --release`: 50k / 63.4k `rust-std` / 400k Chunks)
 
-| Operation | Measured Result | Notes |
+| Benchmark / Operation | Measured Result | Notes |
 | :--- | :--- | :--- |
-| Cold CoW `mmap` mount (`ACTIVE_REV`) | **0.034 – 0.041 ms** | Zero heap index deserialization |
-| 3-channel L1 hybrid search (`--top-k 5`) | **p50 4.54 ms / p95 6.70 ms** | `Hit@5 = 92.86%` across canonical English stdlib suite |
-| Katakana ↔ ASCII cross-script search (`rust-std`) | **4.4 – 8.5 ms** (`0` dict / `0` neural weights) | Space-free Japanese queries (`"ハッシュマップのエントリ"`, `"ベクタの要素をリテインする"`) hit English stdlib directly |
+| Cold CoW `mmap` mount (`ACTIVE_REV`) | **0.029 – 0.034 ms** (400k docs: **0.100 ms**) | Zero heap index deserialization |
+| 50,000-doc Multilingual EN/JA/Code (`--ranker bm25` / `hybrid`) | **p50 0.111 ms (`111 µs`)** / **0.142 ms (`142 µs`)** | `Hit@1 = 97.5%`, `Hit@3 = 100.0%`, `MRR@10 = 0.988`, `NDCG@10 = 0.991` (vs single-field Okapi BM25 `Hit@1 = 75.0%`); `22.14 MiB` (`464 B/doc`) |
+| 400,000-doc Multilingual Scale (`--ranker bm25` / `hybrid`) | **p50 0.111 ms (`111 µs`)** / **0.131 ms (`131 µs`)** | **`170.80 MiB` (`448 B/doc` full text)**, `Hit@1 = 97.5%`, `NDCG@10 = 0.991` |
+| Official Rust `std` (63,363 chunks, English + Katakana 40-query suite) | **p50 0.153 ms (`bm25`)** / **0.212 ms (`hybrid`)** | `Hit@1 = 67.5%`, `Hit@5 = 87.5%`, `MRR@10 = 0.755`, `NDCG@10 = 0.791` (vs single-field Okapi BM25 `Hit@1 = 37.5%`, `MRR@10 = 0.466`, `NDCG@10 = 0.500`) |
 | Lossless binary compaction (`63,791 -> 53,791` docs) | **1.554 s** | Zero re-quantization loss; automatic `(url, anchor)` upsert dedup |
-| Remote HTTPS `seark-registry` + HF `rust-std` sync (~40.4 MiB) | **~5 – 6 s** (local mirror **253 ms**) | Ed25519 Minisign + full BLAKE3 + section CRC32C + atomic `ACTIVE_REV` |
-| Kani bounded model checking (`cargo kani -p seark-core`) | **20 / 20 harnesses verified** | Proof Obligations P1–P10 (`0` failures) |
+| Kani bounded model checking (`cargo kani -p seark-core`) | **21 / 21 harnesses verified** | Proof Obligations P1–P11 (`0` failures) |
 
 ## Verification & Testing
 

@@ -346,6 +346,40 @@ pub fn ascii_consonant_skeletons(word: &str) -> Vec<String> {
         }
     }
 
+    // Preserve CamelCase compound boundaries (`BitSet` -> `Bit`+`Set` -> `"btst"`,
+    // `TcpHeader` -> `Tcp`+`Header` -> `"tkphdr"`) so cross-boundary false digraphs
+    // (`t`+`S` != `ts`, `p`+`H` != `ph`, `c`+`H` != `ch`) do not swallow consonants.
+    if word.bytes().skip(1).any(|b| b.is_ascii_uppercase()) {
+        let mut camel_joined = String::new();
+        let mut seg = Vec::new();
+        let raw_alpha: Vec<u8> = word.bytes().filter(|b| b.is_ascii_alphabetic()).collect();
+        for (i, &b) in raw_alpha.iter().enumerate() {
+            let prev_lower = i > 0 && raw_alpha[i - 1].is_ascii_lowercase();
+            let next_lower = raw_alpha.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+            if !seg.is_empty() && b.is_ascii_uppercase() && (prev_lower || next_lower) {
+                let part_skel = encode_ascii_skeleton(&seg, false);
+                for ch in part_skel.chars() {
+                    if !camel_joined.ends_with(ch) {
+                        camel_joined.push(ch);
+                    }
+                }
+                seg.clear();
+            }
+            seg.push(b.to_ascii_lowercase());
+        }
+        if !seg.is_empty() {
+            let part_skel = encode_ascii_skeleton(&seg, false);
+            for ch in part_skel.chars() {
+                if !camel_joined.ends_with(ch) {
+                    camel_joined.push(ch);
+                }
+            }
+        }
+        if camel_joined.len() >= 2 && !out.contains(&camel_joined) {
+            out.push(camel_joined);
+        }
+    }
+
     out
 }
 

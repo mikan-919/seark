@@ -21,8 +21,8 @@ use seark_core::l0_memory::{
     MemoryPromoteOptions, is_l0_memory_hit, merge_l0_and_l1_responses,
 };
 use seark_core::l1_engine::{
-    PackMount, SearchKernels, SearchParams, SearchResponse, SearchTimings,
-    search_packs_with_kernels,
+    PackMount, RankerMode, SearchKernels, SearchParams, SearchResponse, SearchTimings,
+    search_packs_with_ranker,
 };
 use seark_core::l2_aggregator::{L2Mode, L2TimeRange, is_l2_web_hit, merge_local_and_l2_responses};
 use seark_core::mcp_session::{
@@ -541,6 +541,13 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                         ),
                     ),
                     (
+                        "ranker",
+                        prop_schema(
+                            "string",
+                            "Optional L1 ranker mode: 'hybrid' (default 2-stage Impact-BM25F+ + Identifier + lazy SQ4/RaBitQ) or 'bm25' (pure zero-copy Impact-BM25F/BM25+)",
+                        ),
+                    ),
+                    (
                         "l2_mode",
                         prop_schema(
                             "string",
@@ -1039,6 +1046,12 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             .and_then(JsonValue::as_bool)
             .unwrap_or(self.config.memory_enabled);
 
+        let ranker_mode = match args.get("ranker").and_then(JsonValue::as_str) {
+            Some(raw) => RankerMode::parse(raw)
+                .ok_or_else(|| format!("invalid ranker '{raw}' (expected 'hybrid' or 'bm25')"))?,
+            None => RankerMode::Hybrid,
+        };
+
         let search_params = SearchParams {
             query: query.clone(),
             top_k,
@@ -1061,10 +1074,10 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             let mut combined = Vec::with_capacity(1 + self.mount_slice.len());
             combined.push(ws_mount);
             combined.extend(self.mount_slice.iter().cloned());
-            search_packs_with_kernels(&combined, &search_params, self.kernels)
+            search_packs_with_ranker(&combined, &search_params, self.kernels, ranker_mode)
                 .map_err(|e| format!("L1 search failed: {e}"))?
         } else {
-            search_packs_with_kernels(&self.mount_slice, &search_params, self.kernels)
+            search_packs_with_ranker(&self.mount_slice, &search_params, self.kernels, ranker_mode)
                 .map_err(|e| format!("L1 search failed: {e}"))?
         };
 

@@ -11,8 +11,8 @@ use crate::checked_slice::{CheckedSlice, SliceBoundsError};
 use crate::hash::{blake3_hash, crc32c, xxh3_64};
 use crate::rabitq::{encode_rabitq_doc, encode_sq4_doc};
 use crate::section_codec::{
-    DocMetaInput, build_body_section, build_ident_section, build_metadata_section,
-    build_sparse_section, encode_text_dense_f32, pack_binary1b_from_f32, tokenize_sparse_terms,
+    DocMetaInput, DocSparseFields, build_body_section, build_ident_section, build_metadata_section,
+    build_sparse_section, encode_text_dense_f32, pack_binary1b_from_f32, tokenize_bm25f_corpus,
 };
 use crate::srk_format::{DenseQuant, SRK_MAX_DOCS, SectionKind, SrkFlags, SrkVerifyError};
 use crate::srk_writer::{SrkBuilder, SrkPackMeta, SrkSectionInput, encode_tombstone_bitset};
@@ -1715,7 +1715,7 @@ pub fn build_worktree_srk_generation(
     } else {
         Vec::new()
     };
-    let mut sparse_docs = Vec::with_capacity(chunks.len());
+    let mut bm25f_fields = Vec::with_capacity(chunks.len());
     let mut ident_texts = Vec::with_capacity(chunks.len());
     let mut metas = Vec::with_capacity(chunks.len());
 
@@ -1730,7 +1730,12 @@ pub fn build_worktree_srk_generation(
         if opts.has_fine_dense {
             fine.extend_from_slice(&encode_sq4_doc(&emb));
         }
-        sparse_docs.push(tokenize_sparse_terms(&indexable));
+        bm25f_fields.push(DocSparseFields {
+            title: &c.title,
+            anchor: &c.anchor,
+            breadcrumb: &c.breadcrumb,
+            body: &c.body_text,
+        });
         ident_texts.push(indexable);
         metas.push(DocMetaInput {
             url: c.url.clone(),
@@ -1742,6 +1747,7 @@ pub fn build_worktree_srk_generation(
             scope_tag: c.scope_tag.clone(),
         });
     }
+    let sparse_docs = tokenize_bm25f_corpus(&bm25f_fields);
 
     let ident_refs: Vec<&str> = ident_texts.iter().map(String::as_str).collect();
     let (ident_elem_count, ident_payload) = build_ident_section(&ident_refs);

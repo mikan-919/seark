@@ -20,9 +20,10 @@ use crate::ident_index::{
 use crate::l1_engine::{L1SearchError, SearchHit, SearchParams, SearchResponse, SearchTimings};
 use crate::rabitq::{encode_rabitq_doc, encode_sq4_doc, score_sq4_doc_q16, sq4_record_size};
 use crate::section_codec::{
-    DecodedDocMeta, DocMetaInput, build_body_section, build_ident_section, build_metadata_section,
-    build_sparse_section, canonicalize_url_key_hash, compute_idf_weight_u16, encode_text_dense_f32,
-    pack_binary1b_from_f32, quantize_query_i8, tokenize_sparse_query, tokenize_sparse_terms,
+    DecodedDocMeta, DocMetaInput, DocSparseFields, build_body_section, build_ident_section,
+    build_metadata_section, build_sparse_section, canonicalize_url_key_hash,
+    compute_idf_weight_u16, encode_text_dense_f32, pack_binary1b_from_f32, quantize_query_i8,
+    tokenize_bm25f_corpus, tokenize_sparse_query, tokenize_sparse_terms,
 };
 use crate::srk_format::{DenseQuant, SectionKind, SrkFlags, SrkVerifyError};
 use crate::srk_writer::{SrkBuilder, SrkPackMeta, SrkSectionInput, encode_tombstone_bitset};
@@ -1451,7 +1452,6 @@ impl L0MemoryStore {
         let tb_payload = encode_tombstone_bitset(num_docs, &[])?;
         let mut coarse_payload = Vec::new();
         let mut fine_payload = Vec::new();
-        let mut sparse_docs = Vec::with_capacity(eligible.len());
         let mut ident_texts_owned = Vec::with_capacity(eligible.len());
         let mut meta_inputs = Vec::with_capacity(eligible.len());
         let mut body_owned = Vec::with_capacity(eligible.len());
@@ -1487,7 +1487,6 @@ impl L0MemoryStore {
                 fine_payload.extend_from_slice(&encode_sq4_doc(&unit_vec));
             }
 
-            sparse_docs.push(tokenize_sparse_terms(&feature_text));
             ident_texts_owned.push(format!("{} {} {}", rec.raw_symbol, rec.title, rec.body));
 
             let scope = if rec.scope_tag.is_empty() {
@@ -1508,6 +1507,18 @@ impl L0MemoryStore {
             });
             body_owned.push(rec.body.clone());
         }
+
+        let bm25f_fields: Vec<DocSparseFields<'_>> = eligible
+            .iter()
+            .zip(meta_inputs.iter())
+            .map(|((_, rec), meta)| DocSparseFields {
+                title: &rec.title,
+                anchor: &rec.raw_symbol,
+                breadcrumb: &meta.breadcrumb,
+                body: &rec.body,
+            })
+            .collect();
+        let sparse_docs = tokenize_bm25f_corpus(&bm25f_fields);
 
         let sparse_payload = build_sparse_section(&sparse_docs);
         let sparse_vocab = if sparse_payload.len() >= 8 {
