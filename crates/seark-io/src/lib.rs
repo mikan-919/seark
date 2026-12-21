@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod fetcher;
+pub mod l2_providers;
 pub mod memory_store;
 pub mod registry;
 pub mod rustdoc_ingest;

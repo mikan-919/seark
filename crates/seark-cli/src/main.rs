@@ -14,6 +14,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mcp_server::{
@@ -31,6 +32,7 @@ use seark_core::l1_engine::{
     PackMount, SearchKernels, SearchParams, SearchResponse, SearchTimings, default_dense_adc,
     search_packs_with_kernels,
 };
+use seark_core::l2_aggregator::{L2Mode, L2TimeRange, is_l2_web_hit, merge_local_and_l2_responses};
 use seark_core::rabitq::{encode_rabitq_doc, encode_sq4_doc};
 use seark_core::section_codec::{
     DocMetaInput, build_body_section, build_ident_section, build_metadata_section,
@@ -41,6 +43,10 @@ use seark_core::srk_writer::{SrkBuilder, SrkPackMeta, SrkSectionInput, encode_to
 use seark_core::tombstone::{TombstoneFileBuilder, TombstoneFileView};
 use seark_core::worktree_lsm::{WORKTREE_DEFAULT_DENSE_DIM, is_workspace_code_url};
 use seark_io::fetcher::{DEFAULT_MAX_CHARS, FetchOptions, GroundingFetcher};
+use seark_io::l2_providers::{
+    L2RuntimeConfig, LiveL2JsonExecutor, cache_l2_hits_into_l0_memory, default_l2_config_path,
+    execute_l2_meta_search, parse_provider_csv,
+};
 use seark_io::memory_store::{
     DiskPromoteConfig, current_epoch_secs, load_or_init_memory_store, promote_l0_to_standalone_srk,
     promote_l0_to_store_pack, resolve_default_memory_path, save_memory_store_atomic,
@@ -167,6 +173,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "sync" => cmd_sync(&args[1..]),
         "workspace" => cmd_workspace(&args[1..]),
         "memory" => cmd_memory(&args[1..]),
+        "l2" => cmd_l2(&args[1..]),
         "fetch" => cmd_fetch(&args[1..]),
         "mcp" => cmd_mcp(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
@@ -185,9 +192,10 @@ USAGE:
     seark registry [list] [--registry <url_or_dir>] [--store <store_dir>] [--pubkey <RWQ...|64hex>] [--allow-unsigned] [--json]
     seark sync [<pack_id>...] [--pack <id>...] [--registry <url_or_dir>] [--store <store_dir>] [--pubkey <RWQ...|64hex>] [--require-signature] [--allow-unsigned] [--auto-compact] [--json]
     seark workspace <sync|status> [--workspace-dir <dir>] [--store <store_dir>] [--pack-id <id>] [--scope-tag <tag>] [--force-rebuild] [--force-compact] [--force-hash] [--json]
-    seark search <query> [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--memory <file.smem> | --no-memory] [--workspace-code] [--top-k 5] [--max-per-url 2] [--scope <tag>] [--prefer-scope <tag>] [--workspace-hints [--workspace-dir <dir>]] [--budget-tokens <N>] [--passthrough] [--min-score <0.0..1.0>] [--compact-context] [--json]
+    seark search <query> [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--memory <file.smem> | --no-memory] [--workspace-code] [--l2 <off|auto|always>] [--l2-providers <csv>] [--l2-timeout-ms <ms>] [--l2-time-range <any|day|week|month|year>] [--l2-json-url <url>] [--l2-cache-memory] [--top-k 5] [--max-per-url 2] [--scope <tag>] [--prefer-scope <tag>] [--workspace-hints [--workspace-dir <dir>]] [--budget-tokens <N>] [--passthrough] [--min-score <0.0..1.0>] [--compact-context] [--json]
+    seark l2 <status|search> [<query>] [--providers <csv>] [--timeout-ms <ms>] [--time-range <any|day|week|month|year>] [--custom-json-url <url>] [--top-k 5] [--budget-tokens <N>] [--save-memory] [--compact-context] [--json]
     seark memory <save|list|delete|gc|promote> [options]
-    seark mcp [--stdio | --http 127.0.0.1:29484] [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--memory <file.smem> | --no-memory] [--workspace-code] [--workspace-hints [--workspace-dir <dir>]] [--offline]
+    seark mcp [--stdio | --http 127.0.0.1:29484] [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--memory <file.smem> | --no-memory] [--workspace-code] [--workspace-hints [--workspace-dir <dir>]] [--l2 <off|auto|always>] [--l2-providers <csv>] [--l2-timeout-ms <ms>] [--l2-json-url <url>] [--offline]
     seark fetch <url> [--anchor <id>] [--max-chars 4000] [--ignore-robots] [--json]
     seark pack build (--input <dir> | --rustdoc-html <dir>) --out <file.srk> [--mode embed_url_only|full_text] [--quant rabitq|binary1b] [--fine-sq4] [--gen-id 0] [--pack-id <name>] [--scope-tag <tag>] [--url-prefix <url>] [--max-files <N>] [--max-chunks <N>] [--dense-dim 512] [--tombstones-out <tombstones.bin>]
     seark pack tombstones --pack-id <name> --seq <u64> --spec <gen:num_docs:id1,id2;...> --out <tombstones.bin>
@@ -700,6 +708,12 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     let mut compact_context = false;
     let mut memory_path_opt: Option<PathBuf> = None;
     let mut no_memory = false;
+    let mut l2_mode = L2Mode::Off;
+    let mut l2_providers_opt: Option<Vec<String>> = None;
+    let mut l2_timeout_ms_opt: Option<u64> = None;
+    let mut l2_time_range = L2TimeRange::Any;
+    let mut l2_json_url_opt: Option<String> = None;
+    let mut l2_cache_memory = false;
     let mut json_output = false;
 
     let mut i = 0;
@@ -760,6 +774,38 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                 memory_path_opt = Some(PathBuf::from(next_val(args, &mut i, "--memory")?))
             }
             "--no-memory" => no_memory = true,
+            "--l2" => {
+                let raw = next_val(args, &mut i, "--l2")?;
+                l2_mode = L2Mode::parse(raw).ok_or_else(|| {
+                    format!("invalid --l2 mode '{raw}' (expected off, auto, or always)")
+                })?;
+            }
+            "--l2-providers" => {
+                let parsed = parse_provider_csv(next_val(args, &mut i, "--l2-providers")?);
+                if !parsed.is_empty() {
+                    l2_providers_opt = Some(parsed);
+                }
+            }
+            "--l2-timeout-ms" => {
+                l2_timeout_ms_opt = Some(
+                    next_val(args, &mut i, "--l2-timeout-ms")?
+                        .parse::<u64>()
+                        .map_err(|_| "invalid --l2-timeout-ms integer".to_owned())?
+                        .clamp(100, 30_000),
+                );
+            }
+            "--l2-time-range" => {
+                let raw = next_val(args, &mut i, "--l2-time-range")?;
+                l2_time_range = L2TimeRange::parse(raw).ok_or_else(|| {
+                    format!(
+                        "invalid --l2-time-range '{raw}' (expected any, day, week, month, or year)"
+                    )
+                })?;
+            }
+            "--l2-json-url" => {
+                l2_json_url_opt = Some(next_val(args, &mut i, "--l2-json-url")?.to_owned());
+            }
+            "--l2-cache-memory" => l2_cache_memory = true,
             "--json" => json_output = true,
             arg if arg.starts_with('-') => {
                 return Err(format!("unknown option '{arg}' for 'search'"));
@@ -848,8 +894,10 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     let resolved_mem_path =
         resolve_default_memory_path(memory_path_opt.as_deref(), Some(workspace_dir.as_path()));
     let should_mount_l0 = !no_memory
-        && (memory_path_opt.is_some() || (base_paths.is_empty() && resolved_mem_path.is_file()));
-    let loaded_l0 = if should_mount_l0 {
+        && (memory_path_opt.is_some()
+            || l2_cache_memory
+            || (base_paths.is_empty() && resolved_mem_path.is_file()));
+    let mut loaded_l0 = if should_mount_l0 {
         Some(
             load_or_init_memory_store(&resolved_mem_path, "cli-search").map_err(|e| {
                 format!(
@@ -866,9 +914,17 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
         .as_ref()
         .is_some_and(|m| m.stats(now_secs).live_entries > 0);
 
-    if bundles.is_empty() && !has_live_l0 {
+    let mut l2_cfg = L2RuntimeConfig::from_env_and_optional_toml(None);
+    if let Some(ms) = l2_timeout_ms_opt {
+        l2_cfg.timeout_ms = ms;
+    }
+    if let Some(url) = l2_json_url_opt {
+        l2_cfg.set_custom_json_endpoint(url, None);
+    }
+
+    if bundles.is_empty() && !has_live_l0 && l2_mode == L2Mode::Off {
         return Err(format!(
-            "no active packs found in '{}'; run 'seark registry list' or 'seark sync rust-std' first",
+            "no active packs found in '{}'; run 'seark registry list', 'seark sync rust-std', or pass '--l2 auto'",
             effective_store.display()
         ));
     }
@@ -878,11 +934,12 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
         mounts.push(mount_bundle_view(b)?);
     }
 
+    let now_days = current_epoch_days();
     let params = SearchParams {
         query: query.clone(),
         top_k,
         max_per_url,
-        now_epoch_days: current_epoch_days(),
+        now_epoch_days: now_days,
         hard_scope_tag: hard_scope,
         preferred_scope_tag: preferred_scope,
     };
@@ -900,13 +957,39 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
             .map_err(|e| e.to_string())?
     };
 
-    let resp = if let Some(ref mem_store) = loaded_l0 {
+    let local_resp = if let Some(ref mem_store) = loaded_l0 {
         let l0_resp = mem_store
             .search(&params, now_secs)
             .map_err(|e| e.to_string())?;
         merge_l0_and_l1_responses(l0_resp, l1_resp, top_k, max_per_url)
     } else {
         l1_resp
+    };
+
+    let l2_rep = execute_l2_meta_search(
+        &LiveL2JsonExecutor,
+        &l2_cfg,
+        l2_mode,
+        l2_providers_opt.as_deref(),
+        &query,
+        top_k,
+        l2_time_range,
+        now_days,
+        &local_resp,
+    );
+    if l2_rep.dispatched
+        && l2_cache_memory
+        && !l2_rep.fused_hits.is_empty()
+        && let Some(ref mut mem_store) = loaded_l0
+    {
+        let _ = cache_l2_hits_into_l0_memory(mem_store, &l2_rep.fused_hits, now_secs, top_k);
+        save_memory_store_atomic(&resolved_mem_path, mem_store)
+            .map_err(|e| format!("failed to persist cached L2 findings to L0 memory: {e}"))?;
+    }
+    let resp = if l2_rep.dispatched {
+        merge_local_and_l2_responses(local_resp, l2_rep.response, top_k, max_per_url)
+    } else {
+        local_resp
     };
 
     let packed = pack_search_hits(
@@ -930,10 +1013,14 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     if json_output {
         print!("{{\"query\":\"{}\",", escape_json(&query));
         print!(
-            "\"has_identifiers\":{},\"live_candidates\":{},\"l2_fallback\":{},\"passthrough\":{},\"packed_tokens\":{},",
+            "\"has_identifiers\":{},\"live_candidates\":{},\"l2_fallback\":{},\"l2_mode\":\"{}\",\"l2_dispatched\":{},\"l2_gate_reason\":\"{}\",\"l2_providers_succeeded\":{},\"passthrough\":{},\"packed_tokens\":{},",
             resp.has_identifiers,
             resp.live_candidate_count,
             resp.should_fallback_to_l2,
+            l2_mode.as_str(),
+            l2_rep.dispatched,
+            l2_rep.gate.reason,
+            l2_rep.providers_succeeded,
             packed.passthrough_triggered,
             packed.packed_tokens,
         );
@@ -968,6 +1055,8 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
             };
             let tier = if is_l0_memory_hit(h) {
                 "l0_memory"
+            } else if is_l2_web_hit(h) {
+                "l2_web_json"
             } else if is_workspace_code_url(&h.meta.url) {
                 "workspace_code"
             } else {
@@ -995,11 +1084,14 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
         println!("]}}");
     } else {
         println!(
-            "QUERY: \"{}\" (ident_mode={}, candidates={}, l2_fallback={}, passthrough={}, packed_tokens={}, total={:.3} ms [s1={}us s2={}us s3={}us])",
+            "QUERY: \"{}\" (ident_mode={}, candidates={}, l2_fallback={}, l2_mode={}, l2_dispatched={} [{}], passthrough={}, packed_tokens={}, total={:.3} ms [s1={}us s2={}us s3={}us])",
             query,
             resp.has_identifiers,
             resp.live_candidate_count,
             resp.should_fallback_to_l2,
+            l2_mode.as_str(),
+            l2_rep.dispatched,
+            l2_rep.gate.reason,
             packed.passthrough_triggered,
             packed.packed_tokens,
             (resp.timings.total_us as f64) / 1000.0,
@@ -1024,6 +1116,8 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
             };
             let tier_badge = if is_l0_memory_hit(h) {
                 "[L0-MEM] "
+            } else if is_l2_web_hit(h) {
+                "[L2-WEB] "
             } else if is_workspace_code_url(&h.meta.url) {
                 "[WS-CODE] "
             } else {
@@ -1699,6 +1793,10 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
     let mut workspace_dir = PathBuf::from(".");
     let mut memory_path_opt: Option<PathBuf> = None;
     let mut no_memory = false;
+    let mut l2_mode = L2Mode::Off;
+    let mut l2_providers_opt: Option<Vec<String>> = None;
+    let mut l2_timeout_ms_opt: Option<u64> = None;
+    let mut l2_json_url_opt: Option<String> = None;
     let mut offline_only = false;
 
     let mut i = 0;
@@ -1739,6 +1837,29 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
                 memory_path_opt = Some(PathBuf::from(next_val(args, &mut i, "--memory")?))
             }
             "--no-memory" => no_memory = true,
+            "--l2" => {
+                let raw = next_val(args, &mut i, "--l2")?;
+                l2_mode = L2Mode::parse(raw).ok_or_else(|| {
+                    format!("invalid --l2 mode '{raw}' (expected off, auto, or always)")
+                })?;
+            }
+            "--l2-providers" => {
+                let parsed = parse_provider_csv(next_val(args, &mut i, "--l2-providers")?);
+                if !parsed.is_empty() {
+                    l2_providers_opt = Some(parsed);
+                }
+            }
+            "--l2-timeout-ms" => {
+                l2_timeout_ms_opt = Some(
+                    next_val(args, &mut i, "--l2-timeout-ms")?
+                        .parse::<u64>()
+                        .map_err(|_| "invalid --l2-timeout-ms integer".to_owned())?
+                        .clamp(100, 30_000),
+                );
+            }
+            "--l2-json-url" => {
+                l2_json_url_opt = Some(next_val(args, &mut i, "--l2-json-url")?.to_owned());
+            }
             "--offline" => offline_only = true,
             other => return Err(format!("unknown option '{other}' for 'mcp'")),
         }
@@ -1837,6 +1958,23 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
         (Some(mpath), Some(mem))
     };
 
+    let mut l2_config = L2RuntimeConfig::from_env_and_optional_toml(None);
+    if let Some(ms) = l2_timeout_ms_opt {
+        l2_config.timeout_ms = ms;
+    }
+    if let Some(url) = l2_json_url_opt {
+        l2_config.set_custom_json_endpoint(url, None);
+    }
+    if let Some(filter) = l2_providers_opt {
+        l2_config.default_filter = Some(filter);
+    }
+    let effective_l2_mode = if offline_only { L2Mode::Off } else { l2_mode };
+    let l2_executor: Option<Arc<dyn seark_io::l2_providers::L2JsonExecutor>> = if offline_only {
+        None
+    } else {
+        Some(Arc::new(LiveL2JsonExecutor))
+    };
+
     let config = McpServerConfig {
         now_epoch_days: current_epoch_days(),
         workspace_hints,
@@ -1846,6 +1984,10 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
         initial_memory,
         workspace_code_dir: use_workspace_code.then(|| workspace_dir.clone()),
         workspace_auto_sync: use_workspace_code,
+        l2_mode: effective_l2_mode,
+        l2_config,
+        l2_offline_airgap: offline_only,
+        l2_executor,
         ..McpServerConfig::default()
     };
     let kernels = simd_search_kernels();
@@ -1886,6 +2028,342 @@ fn cmd_workspace(args: &[String]) -> Result<(), String> {
         arg if arg.starts_with('-') => cmd_workspace_sync(args),
         _ => Err("usage: seark workspace <sync|status> [options]".to_owned()),
     }
+}
+
+fn cmd_l2(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    match sub {
+        "status" | "providers" => cmd_l2_status(&args[1..]),
+        "search" => cmd_l2_search(&args[1..]),
+        arg if arg.starts_with('-') => cmd_l2_status(args),
+        _ => Err("usage: seark l2 <status|search> [options]".to_owned()),
+    }
+}
+
+fn cmd_l2_status(args: &[String]) -> Result<(), String> {
+    let mut config_path: Option<PathBuf> = None;
+    let mut filter_opt: Option<Vec<String>> = None;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                config_path = Some(PathBuf::from(next_val(args, &mut i, "--config")?));
+            }
+            "--providers" => {
+                let parsed = parse_provider_csv(next_val(args, &mut i, "--providers")?);
+                if !parsed.is_empty() {
+                    filter_opt = Some(parsed);
+                }
+            }
+            "--json" => json_output = true,
+            other => return Err(format!("unknown option '{other}' for 'l2 status'")),
+        }
+        i += 1;
+    }
+
+    let cfg = L2RuntimeConfig::from_env_and_optional_toml(config_path.as_deref());
+    let active = cfg.active_providers(filter_opt.as_deref());
+    let default_cfg_path = config_path.or_else(default_l2_config_path);
+
+    if json_output {
+        let cfg_str = default_cfg_path
+            .as_ref()
+            .map_or_else(String::new, |p| p.display().to_string());
+        print!(
+            "{{\"config_path\":\"{}\",\"timeout_ms\":{},\"rrf_k\":{},\"auto_min_score_q16\":{},\"trust_cap_q16\":{},\"ready_count\":{},\"providers\":[",
+            escape_json(&cfg_str),
+            cfg.timeout_ms,
+            cfg.rrf_k,
+            cfg.auto_min_score_q16,
+            cfg.trust_cap_q16,
+            active.len(),
+        );
+        for (idx, p) in cfg.providers.iter().enumerate() {
+            if idx > 0 {
+                print!(",");
+            }
+            print!(
+                "{{\"id\":\"{}\",\"ready\":{},\"requires_api_key\":{},\"has_credentials\":{},\"weight_q16\":{}}}",
+                escape_json(&p.id),
+                p.is_ready(),
+                p.requires_api_key,
+                p.api_key.as_deref().is_some_and(|k| !k.is_empty()),
+                p.weight_q16,
+            );
+        }
+        println!("]}}");
+    } else {
+        println!(
+            "L2 JSON Meta-Aggregator (timeout={} ms, rrf_k={}, auto_min_q16={}, trust_cap_q16={}, ready={}/{})",
+            cfg.timeout_ms,
+            cfg.rrf_k,
+            cfg.auto_min_score_q16,
+            cfg.trust_cap_q16,
+            active.len(),
+            cfg.providers.len(),
+        );
+        for p in &cfg.providers {
+            let state = if p.is_ready() {
+                "READY"
+            } else if p.requires_api_key {
+                "MISSING_API_KEY"
+            } else {
+                "UNCONFIGURED_URL"
+            };
+            println!(
+                "  - {:<13} [{:<16}] weight_q16={} (key_required={})",
+                p.id, state, p.weight_q16, p.requires_api_key
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_l2_search(args: &[String]) -> Result<(), String> {
+    let mut query: Option<String> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut filter_opt: Option<Vec<String>> = None;
+    let mut timeout_ms_opt: Option<u64> = None;
+    let mut time_range = L2TimeRange::Any;
+    let mut custom_json_url: Option<String> = None;
+    let mut top_k: usize = 5;
+    let mut budget_tokens: Option<usize> = None;
+    let mut save_memory = false;
+    let mut memory_path_opt: Option<PathBuf> = None;
+    let mut compact_context = false;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                config_path = Some(PathBuf::from(next_val(args, &mut i, "--config")?));
+            }
+            "--providers" => {
+                let parsed = parse_provider_csv(next_val(args, &mut i, "--providers")?);
+                if !parsed.is_empty() {
+                    filter_opt = Some(parsed);
+                }
+            }
+            "--timeout-ms" => {
+                timeout_ms_opt = Some(
+                    next_val(args, &mut i, "--timeout-ms")?
+                        .parse::<u64>()
+                        .map_err(|_| "invalid --timeout-ms integer".to_owned())?
+                        .clamp(100, 30_000),
+                );
+            }
+            "--time-range" => {
+                let raw = next_val(args, &mut i, "--time-range")?;
+                time_range = L2TimeRange::parse(raw).ok_or_else(|| {
+                    format!(
+                        "invalid --time-range '{raw}' (expected any, day, week, month, or year)"
+                    )
+                })?;
+            }
+            "--custom-json-url" => {
+                custom_json_url = Some(next_val(args, &mut i, "--custom-json-url")?.to_owned());
+            }
+            "--top-k" => {
+                top_k = next_val(args, &mut i, "--top-k")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --top-k integer".to_owned())?
+                    .clamp(1, 25);
+            }
+            "--budget-tokens" => {
+                budget_tokens = Some(
+                    next_val(args, &mut i, "--budget-tokens")?
+                        .parse::<usize>()
+                        .map_err(|_| "invalid --budget-tokens integer".to_owned())?,
+                );
+            }
+            "--save-memory" => save_memory = true,
+            "--memory" => {
+                memory_path_opt = Some(PathBuf::from(next_val(args, &mut i, "--memory")?));
+            }
+            "--compact-context" => compact_context = true,
+            "--json" => json_output = true,
+            arg if arg.starts_with('-') => {
+                return Err(format!("unknown option '{arg}' for 'l2 search'"));
+            }
+            q => {
+                if let Some(existing) = &mut query {
+                    existing.push(' ');
+                    existing.push_str(q);
+                } else {
+                    query = Some(q.to_owned());
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let query = query.ok_or_else(|| "missing <query> for 'seark l2 search'".to_owned())?;
+    let mut cfg = L2RuntimeConfig::from_env_and_optional_toml(config_path.as_deref());
+    if let Some(ms) = timeout_ms_opt {
+        cfg.timeout_ms = ms;
+    }
+    if let Some(url) = custom_json_url {
+        cfg.set_custom_json_endpoint(url, None);
+    }
+
+    let empty_local = SearchResponse {
+        hits: Vec::new(),
+        live_candidate_count: 0,
+        has_identifiers: false,
+        should_fallback_to_l2: true,
+        timings: SearchTimings::default(),
+    };
+    let rep = execute_l2_meta_search(
+        &LiveL2JsonExecutor,
+        &cfg,
+        L2Mode::Always,
+        filter_opt.as_deref(),
+        &query,
+        top_k,
+        time_range,
+        current_epoch_days(),
+        &empty_local,
+    );
+
+    let mut cached_to_l0 = 0usize;
+    if save_memory && !rep.fused_hits.is_empty() {
+        let mem_path =
+            resolve_default_memory_path(memory_path_opt.as_deref(), Some(Path::new(".")));
+        let mut store = load_or_init_memory_store(&mem_path, "cli-l2")
+            .map_err(|e| format!("failed to load L0 memory '{}': {e}", mem_path.display()))?;
+        cached_to_l0 =
+            cache_l2_hits_into_l0_memory(&mut store, &rep.fused_hits, current_epoch_secs(), top_k);
+        save_memory_store_atomic(&mem_path, &store)
+            .map_err(|e| format!("failed to save L0 memory: {e}"))?;
+    }
+
+    let packed = pack_search_hits(
+        &rep.response,
+        &BudgetPackConfig {
+            budget_tokens,
+            passthrough: false,
+            min_score_q16: None,
+            dedup_session: false,
+        },
+        None,
+    );
+
+    if compact_context && !json_output {
+        if !packed.packed_context.is_empty() {
+            print!("{}", packed.packed_context);
+        }
+        return Ok(());
+    }
+
+    if json_output {
+        print!(
+            "{{\"query\":\"{}\",\"providers_queried\":{},\"providers_succeeded\":{},\"raw_hit_count\":{},\"elapsed_us\":{},\"packed_tokens\":{},\"cached_to_l0\":{},\"diagnostics\":[",
+            escape_json(&query),
+            rep.providers_queried,
+            rep.providers_succeeded,
+            rep.raw_hit_count,
+            rep.total_elapsed_us,
+            packed.packed_tokens,
+            cached_to_l0,
+        );
+        for (idx, d) in rep.diagnostics.iter().enumerate() {
+            if idx > 0 {
+                print!(",");
+            }
+            print!(
+                "{{\"provider_id\":\"{}\",\"elapsed_us\":{},\"hit_count\":{}",
+                escape_json(&d.provider_id),
+                d.elapsed_us,
+                d.hit_count,
+            );
+            if let Some(ref err) = d.error {
+                print!(",\"error\":\"{}\"", escape_json(err));
+            }
+            print!("}}");
+        }
+        print!(
+            "],\"packed_context\":\"{}\",\"hits\":[",
+            escape_json(&packed.packed_context)
+        );
+        for (idx, ph) in packed.hits.iter().enumerate() {
+            if idx > 0 {
+                print!(",");
+            }
+            let h = &ph.hit;
+            let fh_opt = rep
+                .fused_hits
+                .iter()
+                .find(|fh| fh.canonical_url == h.meta.url);
+            let provs = fh_opt.map_or_else(String::new, |fh| {
+                fh.providers
+                    .iter()
+                    .map(|p| format!("\"{}\"", escape_json(p)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            });
+            print!(
+                "{{\"rank\":{},\"score_q16\":{},\"raw_rrf_q16\":{},\"providers\":[{}],\"url\":\"{}\",\"title\":\"{}\"",
+                idx + 1,
+                h.score_q16.raw(),
+                h.sparse_q16.raw(),
+                provs,
+                escape_json(&h.meta.url),
+                escape_json(&h.meta.title),
+            );
+            if let Some(ref body) = ph.trimmed_body {
+                print!(",\"body\":\"{}\"", escape_json(body));
+            }
+            print!("}}");
+        }
+        println!("]}}");
+    } else {
+        println!(
+            "L2 META-SEARCH: \"{}\" (providers={}/{}, raw_hits={}, packed_tokens={}, elapsed={:.2} ms)",
+            query,
+            rep.providers_succeeded,
+            rep.providers_queried,
+            rep.raw_hit_count,
+            packed.packed_tokens,
+            (rep.total_elapsed_us as f64) / 1000.0,
+        );
+        for d in &rep.diagnostics {
+            match &d.error {
+                Some(err) => println!(
+                    "  provider {:<13}: ERROR ({:.2} ms) — {}",
+                    d.provider_id,
+                    (d.elapsed_us as f64) / 1000.0,
+                    err
+                ),
+                None => println!(
+                    "  provider {:<13}: {} hits ({:.2} ms)",
+                    d.provider_id,
+                    d.hit_count,
+                    (d.elapsed_us as f64) / 1000.0
+                ),
+            }
+        }
+        for (idx, ph) in packed.hits.iter().enumerate() {
+            let h = &ph.hit;
+            println!(
+                "  [{}] [L2-WEB] score={:.4} (q16={} | rrf={}) {} [{}]",
+                idx + 1,
+                (h.score_q16.raw() as f64) / 65_536.0,
+                h.score_q16.raw(),
+                h.sparse_q16.raw(),
+                h.meta.title,
+                h.meta.breadcrumb,
+            );
+            println!("      {}", h.meta.url);
+            if let Some(ref body) = ph.trimmed_body {
+                let preview: String = body.chars().take(150).collect();
+                println!("      snippet: {preview}");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cmd_workspace_sync(args: &[String]) -> Result<(), String> {
@@ -2817,5 +3295,10 @@ mod tests {
 
         seark_io::registry::clear_readonly_tree(&dir);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_l2_status_json_lists_ready_zero_key_providers() {
+        cmd_l2(&["status".into(), "--json".into()]).expect("seark l2 status --json");
     }
 }

@@ -4,9 +4,11 @@
 //! proof witnesses (`#![forbid(unsafe_code)]`, `std`-only).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use seark_core::budget::{
@@ -22,6 +24,7 @@ use seark_core::l1_engine::{
     PackMount, SearchKernels, SearchParams, SearchResponse, SearchTimings,
     search_packs_with_kernels,
 };
+use seark_core::l2_aggregator::{L2Mode, L2TimeRange, is_l2_web_hit, merge_local_and_l2_responses};
 use seark_core::mcp_session::{
     DEFAULT_SESSION_ALLOWLIST_CAPACITY, SessionAllowlist, SessionApprovedUrl, canonicalize_http_url,
 };
@@ -32,6 +35,10 @@ use seark_core::srk_format::{SectionKind, SrkView};
 use seark_core::tombstone::{DocRef, TombstoneFileView};
 use seark_core::worktree_lsm::{WORKTREE_DEFAULT_DENSE_DIM, is_workspace_code_url};
 use seark_io::fetcher::{FetchOptions, GroundingFetcher};
+use seark_io::l2_providers::{
+    L2JsonExecutor, L2RuntimeConfig, UNTRUSTED_EXTERNAL_WEB_TRUST_LEVEL,
+    cache_l2_hits_into_l0_memory, execute_l2_meta_search, parse_provider_csv,
+};
 use seark_io::memory_store::{
     DiskPromoteConfig, current_epoch_secs, promote_l0_to_standalone_srk, promote_l0_to_store_pack,
     save_memory_store_atomic,
@@ -127,7 +134,7 @@ pub struct MountedPackDescriptor<'a> {
 }
 
 /// Runtime configuration for [`McpEngine`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct McpServerConfig {
     pub allowlist_capacity: usize,
     pub default_top_k: usize,
@@ -143,6 +150,26 @@ pub struct McpServerConfig {
     pub workspace_auto_sync: bool,
     pub workspace_dense_dim: u16,
     pub workspace_debounce_ms: u64,
+    pub l2_mode: L2Mode,
+    pub l2_config: L2RuntimeConfig,
+    pub l2_offline_airgap: bool,
+    pub l2_executor: Option<Arc<dyn L2JsonExecutor>>,
+}
+
+impl fmt::Debug for McpServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpServerConfig")
+            .field("allowlist_capacity", &self.allowlist_capacity)
+            .field("default_top_k", &self.default_top_k)
+            .field("default_max_per_url", &self.default_max_per_url)
+            .field("now_epoch_days", &self.now_epoch_days)
+            .field("memory_enabled", &self.memory_enabled)
+            .field("workspace_code_dir", &self.workspace_code_dir)
+            .field("l2_mode", &self.l2_mode)
+            .field("l2_offline_airgap", &self.l2_offline_airgap)
+            .field("has_l2_executor", &self.l2_executor.is_some())
+            .finish()
+    }
 }
 
 impl Default for McpServerConfig {
@@ -162,6 +189,10 @@ impl Default for McpServerConfig {
             workspace_auto_sync: true,
             workspace_dense_dim: WORKTREE_DEFAULT_DENSE_DIM,
             workspace_debounce_ms: 250,
+            l2_mode: L2Mode::Off,
+            l2_config: L2RuntimeConfig::default(),
+            l2_offline_airgap: false,
+            l2_executor: None,
         }
     }
 }
@@ -509,6 +540,34 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                             "If true, omit redundant body text for chunks already delivered in this MCP session",
                         ),
                     ),
+                    (
+                        "l2_mode",
+                        prop_schema(
+                            "string",
+                            "Optional L2 external JSON search policy ('off' [default], 'auto' [fallback when L0/L1 confidence is low or stale], or 'always')",
+                        ),
+                    ),
+                    (
+                        "l2_providers",
+                        prop_schema(
+                            "string",
+                            "Optional comma-separated L2 JSON provider IDs (e.g. 'wikipedia,crates-io,hn-algolia,github-repos,brave,tavily')",
+                        ),
+                    ),
+                    (
+                        "time_range",
+                        prop_schema(
+                            "string",
+                            "Optional recency window ('any' [default], 'day', 'week', 'month', 'year')",
+                        ),
+                    ),
+                    (
+                        "l2_cache_memory",
+                        prop_schema(
+                            "boolean",
+                            "If true, caches retrieved L2 external JSON findings into verified L0 working memory (.smem, 3-day TTL)",
+                        ),
+                    ),
                 ]),
                 &["query"],
             ),
@@ -763,6 +822,62 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                 ]),
                 &[],
             ),
+            tool_schema(
+                "seark_l2_search",
+                "Executes parallel structured JSON meta-search across non-scraping official APIs (wikipedia [auto EN/JA], crates-io, github-repos, hn-algolia, plus keyed brave/tavily/serper/exa/custom-json), fuses rankings via Kani P10-verified Q0.16 Weighted RRF, enforces P7 token budgets, registers canonical URLs in the session P6 allowlist for seark_read_page, and optionally caches findings in L0 .smem working memory.",
+                JsonValue::obj([
+                    (
+                        "query",
+                        prop_schema(
+                            "string",
+                            "Search query in English, Japanese, or code identifiers",
+                        ),
+                    ),
+                    (
+                        "providers",
+                        prop_schema(
+                            "string",
+                            "Optional comma-separated provider IDs (default: all ready configured & zero-key JSON providers)",
+                        ),
+                    ),
+                    (
+                        "top_k",
+                        prop_schema(
+                            "integer",
+                            "Maximum fused hits to return (1..=25, default 5)",
+                        ),
+                    ),
+                    (
+                        "time_range",
+                        prop_schema(
+                            "string",
+                            "Optional recency filter ('any' [default], 'day', 'week', 'month', 'year')",
+                        ),
+                    ),
+                    (
+                        "budget_tokens",
+                        prop_schema(
+                            "integer",
+                            "Optional strict upper bound on packed_context & snippet tokens (P7 verified)",
+                        ),
+                    ),
+                    (
+                        "dedup_session",
+                        prop_schema(
+                            "boolean",
+                            "If true, suppress redundant body snippets already delivered in this MCP session",
+                        ),
+                    ),
+                    (
+                        "save_to_memory",
+                        prop_schema(
+                            "boolean",
+                            "If true, caches retrieved L2 findings into verified L0 working memory (.smem, 3-day TTL)",
+                        ),
+                    ),
+                ]),
+                &["query"],
+            ),
         ];
         JsonValue::obj([("tools", JsonValue::Array(tools))])
     }
@@ -796,6 +911,7 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             "seark_memory_status" | "memory_status" => Ok(self.tool_memory_status(&args)),
             "seark_memory_promote" | "memory_promote" => self.tool_memory_promote(&args),
             "seark_workspace_sync" | "workspace_sync" => self.tool_workspace_sync(&args),
+            "seark_l2_search" | "l2_search" => self.tool_l2_search(session_key, &args),
             _ => {
                 return jsonrpc_err(
                     id,
@@ -826,10 +942,48 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
 
         self.auto_refresh_worktree_if_due()?;
 
+        let requested_l2_mode = match args.get("l2_mode").and_then(JsonValue::as_str) {
+            Some(s) if !s.trim().is_empty() => L2Mode::parse(s).ok_or_else(|| {
+                format!("invalid 'l2_mode' '{s}' (expected off, auto, or always)")
+            })?,
+            _ => self.config.l2_mode,
+        };
+        if self.config.l2_offline_airgap && requested_l2_mode != L2Mode::Off {
+            return Err(
+                "L2 external meta-search is disabled under --offline airgap mode".to_owned(),
+            );
+        }
+        let effective_l2_mode = if self.config.l2_offline_airgap {
+            L2Mode::Off
+        } else {
+            requested_l2_mode
+        };
+
+        let time_range = match args.get("time_range").and_then(JsonValue::as_str) {
+            Some(s) if !s.trim().is_empty() => L2TimeRange::parse(s).ok_or_else(|| {
+                format!("invalid 'time_range' '{s}' (expected any, day, week, month, or year)")
+            })?,
+            _ => L2TimeRange::Any,
+        };
+        let l2_provider_filter = args
+            .get("l2_providers")
+            .and_then(JsonValue::as_str)
+            .map(parse_provider_csv)
+            .filter(|v| !v.is_empty());
+        let l2_cache_memory = args
+            .get("l2_cache_memory")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+
         let now_secs = self.effective_now_secs();
         let has_live_l0 =
             self.config.memory_enabled && self.l0_memory.stats(now_secs).live_entries > 0;
-        if self.mount_slice.is_empty() && self.worktree_pack.is_none() && !has_live_l0 {
+        let can_use_l2 = effective_l2_mode != L2Mode::Off && self.config.l2_executor.is_some();
+        if self.mount_slice.is_empty()
+            && self.worktree_pack.is_none()
+            && !has_live_l0
+            && !can_use_l2
+        {
             return Err(
                 "no .srk packs, workspace LSM pack, or live L0 working-memory entries are currently mounted"
                     .to_owned(),
@@ -914,7 +1068,7 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                 .map_err(|e| format!("L1 search failed: {e}"))?
         };
 
-        let resp = if include_memory && self.config.memory_enabled {
+        let local_resp = if include_memory && self.config.memory_enabled {
             let l0_resp = self
                 .l0_memory
                 .search(&search_params, now_secs)
@@ -922,6 +1076,78 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             merge_l0_and_l1_responses(l0_resp, l1_resp, top_k, max_per_url)
         } else {
             l1_resp
+        };
+
+        let mut l2_cached_count = 0usize;
+        let (resp, l2_meta_json) = if let Some(ref exec) = self.config.l2_executor {
+            let l2_rep = execute_l2_meta_search(
+                exec.as_ref(),
+                &self.config.l2_config,
+                effective_l2_mode,
+                l2_provider_filter.as_deref(),
+                &query,
+                top_k,
+                time_range,
+                self.config.now_epoch_days,
+                &local_resp,
+            );
+            let merged = if l2_rep.dispatched {
+                if l2_cache_memory && self.config.memory_enabled && !l2_rep.fused_hits.is_empty() {
+                    l2_cached_count = cache_l2_hits_into_l0_memory(
+                        &mut self.l0_memory,
+                        &l2_rep.fused_hits,
+                        now_secs,
+                        top_k,
+                    );
+                    let _ = self.persist_memory_if_configured();
+                }
+                merge_local_and_l2_responses(local_resp, l2_rep.response, top_k, max_per_url)
+            } else {
+                local_resp
+            };
+            let meta = JsonValue::obj([
+                (
+                    "mode",
+                    JsonValue::Str(effective_l2_mode.as_str().to_owned()),
+                ),
+                ("dispatched", JsonValue::Bool(l2_rep.dispatched)),
+                ("gate_reason", JsonValue::Str(l2_rep.gate.reason.to_owned())),
+                (
+                    "providers_queried",
+                    JsonValue::Uint(l2_rep.providers_queried as u64),
+                ),
+                (
+                    "providers_succeeded",
+                    JsonValue::Uint(l2_rep.providers_succeeded as u64),
+                ),
+                ("elapsed_us", JsonValue::Uint(l2_rep.total_elapsed_us)),
+                ("cached_to_l0", JsonValue::Uint(l2_cached_count as u64)),
+            ]);
+            (merged, meta)
+        } else {
+            let meta = JsonValue::obj([
+                (
+                    "mode",
+                    JsonValue::Str(effective_l2_mode.as_str().to_owned()),
+                ),
+                ("dispatched", JsonValue::Bool(false)),
+                (
+                    "gate_reason",
+                    JsonValue::Str(
+                        if self.config.l2_offline_airgap {
+                            "offline_airgap"
+                        } else {
+                            "l2_disabled"
+                        }
+                        .to_owned(),
+                    ),
+                ),
+                ("providers_queried", JsonValue::Uint(0)),
+                ("providers_succeeded", JsonValue::Uint(0)),
+                ("elapsed_us", JsonValue::Uint(0)),
+                ("cached_to_l0", JsonValue::Uint(0)),
+            ]);
+            (local_resp, meta)
         };
 
         let pack_cfg = BudgetPackConfig {
@@ -996,7 +1222,8 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                 JsonValue::Uint(u64::from(dref.local_doc_id)),
             );
             let from_l0 = is_l0_memory_hit(h);
-            let from_ws = !from_l0 && is_workspace_code_url(&h.meta.url);
+            let from_l2 = !from_l0 && is_l2_web_hit(h);
+            let from_ws = !from_l0 && !from_l2 && is_workspace_code_url(&h.meta.url);
             if from_l0 && !ph.already_seen_in_session {
                 let _ = self.l0_memory.reinforce_slot(dref.local_doc_id, now_secs);
             }
@@ -1005,6 +1232,8 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                 JsonValue::Str(
                     if from_l0 {
                         "l0_memory"
+                    } else if from_l2 {
+                        "l2_web_json"
                     } else if from_ws {
                         "workspace_code"
                     } else {
@@ -1018,6 +1247,8 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                 JsonValue::Str(
                     if from_l0 {
                         "verified_l0_memory"
+                    } else if from_l2 {
+                        UNTRUSTED_EXTERNAL_WEB_TRUST_LEVEL
                     } else if from_ws {
                         "verified_workspace_code"
                     } else {
@@ -1057,6 +1288,7 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                 JsonValue::Uint(resp.live_candidate_count as u64),
             ),
             ("l2_fallback", JsonValue::Bool(resp.should_fallback_to_l2)),
+            ("l2_meta", l2_meta_json),
             ("passthrough", JsonValue::Bool(packed.passthrough_triggered)),
             (
                 "packed_tokens",
@@ -1623,6 +1855,32 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
 
         let now_secs = self.effective_now_secs();
         let mem_stats = self.l0_memory.stats(now_secs);
+        let ready_l2: Vec<JsonValue> = self
+            .config
+            .l2_config
+            .active_providers(None)
+            .into_iter()
+            .map(|p| JsonValue::Str(p.id))
+            .collect();
+        let l2_status_json = JsonValue::obj([
+            (
+                "default_mode",
+                JsonValue::Str(self.config.l2_mode.as_str().to_owned()),
+            ),
+            (
+                "offline_airgap",
+                JsonValue::Bool(self.config.l2_offline_airgap),
+            ),
+            (
+                "executor_ready",
+                JsonValue::Bool(self.config.l2_executor.is_some()),
+            ),
+            (
+                "timeout_ms",
+                JsonValue::Uint(self.config.l2_config.timeout_ms),
+            ),
+            ("ready_providers", JsonValue::Array(ready_l2)),
+        ]);
         let sess = self.session_state_mut(session_key);
         let sid = sess.allowlist.session_id();
         let allow_len = sess.allowlist.len() as u64;
@@ -1632,6 +1890,7 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             ("pack_count", JsonValue::Uint(pack_items.len() as u64)),
             ("packs", JsonValue::Array(pack_items)),
             ("workspace_lsm", ws_status_json),
+            ("l2_aggregator", l2_status_json),
             (
                 "l0_memory",
                 JsonValue::obj([
@@ -2074,6 +2333,192 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             ("compacted", JsonValue::Bool(rep.compacted)),
             ("was_noop", JsonValue::Bool(rep.was_noop)),
             ("elapsed_us", JsonValue::Uint(rep.elapsed_micros as u64)),
+        ]))
+    }
+
+    fn tool_l2_search(&mut self, session_key: &str, args: &JsonValue) -> Result<JsonValue, String> {
+        if self.config.l2_offline_airgap {
+            return Err("seark_l2_search is disabled under --offline airgap mode".to_owned());
+        }
+        let exec =
+            self.config.l2_executor.clone().ok_or_else(|| {
+                "L2 JSON executor is not configured on this MCP server".to_owned()
+            })?;
+
+        let query = args
+            .get("query")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .ok_or_else(|| "missing non-empty 'query' string".to_owned())?
+            .to_owned();
+        let top_k = args
+            .get("top_k")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(self.config.default_top_k)
+            .clamp(1, 25);
+        let time_range = match args.get("time_range").and_then(JsonValue::as_str) {
+            Some(s) if !s.trim().is_empty() => L2TimeRange::parse(s).ok_or_else(|| {
+                format!("invalid 'time_range' '{s}' (expected any, day, week, month, or year)")
+            })?,
+            _ => L2TimeRange::Any,
+        };
+        let provider_filter = args
+            .get("providers")
+            .and_then(JsonValue::as_str)
+            .map(parse_provider_csv)
+            .filter(|v| !v.is_empty());
+        let budget_tokens = args
+            .get("budget_tokens")
+            .and_then(JsonValue::as_usize)
+            .map(|b| b.clamp(1, 131_072));
+        let dedup_session = args
+            .get("dedup_session")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let save_to_memory = args
+            .get("save_to_memory")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+
+        let dummy_local = SearchResponse {
+            hits: Vec::new(),
+            live_candidate_count: 0,
+            has_identifiers: false,
+            should_fallback_to_l2: true,
+            timings: SearchTimings::default(),
+        };
+
+        let rep = execute_l2_meta_search(
+            exec.as_ref(),
+            &self.config.l2_config,
+            L2Mode::Always,
+            provider_filter.as_deref(),
+            &query,
+            top_k,
+            time_range,
+            self.config.now_epoch_days,
+            &dummy_local,
+        );
+
+        let mut cached_to_l0 = 0usize;
+        if save_to_memory && self.config.memory_enabled && !rep.fused_hits.is_empty() {
+            let now_secs = self.effective_now_secs();
+            cached_to_l0 =
+                cache_l2_hits_into_l0_memory(&mut self.l0_memory, &rep.fused_hits, now_secs, top_k);
+            let _ = self.persist_memory_if_configured();
+        }
+
+        let pack_cfg = BudgetPackConfig {
+            budget_tokens,
+            passthrough: false,
+            min_score_q16: None,
+            dedup_session,
+        };
+        let packed = {
+            let sess = self.session_state_mut(session_key);
+            pack_search_hits(&rep.response, &pack_cfg, Some(&mut sess.seen_docs))
+        };
+
+        let mut urls_to_register = Vec::with_capacity(packed.hits.len());
+        let mut hits_json = Vec::with_capacity(packed.hits.len());
+        for (idx, ph) in packed.hits.iter().enumerate() {
+            let h = &ph.hit;
+            urls_to_register.push(h.meta.url.clone());
+            let fh_opt = rep
+                .fused_hits
+                .iter()
+                .find(|fh| fh.canonical_url == h.meta.url);
+            let providers_arr = fh_opt.map_or_else(Vec::new, |fh| {
+                fh.providers
+                    .iter()
+                    .map(|p| JsonValue::Str(p.clone()))
+                    .collect()
+            });
+            let best_rank = fh_opt.map_or(1, |fh| u64::from(fh.best_rank_1based));
+            let mut hit_map = BTreeMap::new();
+            hit_map.insert("rank".to_owned(), JsonValue::Uint((idx + 1) as u64));
+            hit_map.insert(
+                "score_q16".to_owned(),
+                JsonValue::Uint(u64::from(h.score_q16.raw())),
+            );
+            hit_map.insert(
+                "raw_rrf_q16".to_owned(),
+                JsonValue::Uint(u64::from(h.sparse_q16.raw())),
+            );
+            hit_map.insert("url".to_owned(), JsonValue::Str(h.meta.url.clone()));
+            hit_map.insert("title".to_owned(), JsonValue::Str(h.meta.title.clone()));
+            hit_map.insert(
+                "scope_tag".to_owned(),
+                JsonValue::Str(h.meta.scope_tag.clone()),
+            );
+            hit_map.insert(
+                "provider_count".to_owned(),
+                JsonValue::Uint(providers_arr.len() as u64),
+            );
+            hit_map.insert("providers".to_owned(), JsonValue::Array(providers_arr));
+            hit_map.insert("best_provider_rank".to_owned(), JsonValue::Uint(best_rank));
+            hit_map.insert(
+                "source_tier".to_owned(),
+                JsonValue::Str("l2_web_json".to_owned()),
+            );
+            hit_map.insert(
+                "trust_level".to_owned(),
+                JsonValue::Str(UNTRUSTED_EXTERNAL_WEB_TRUST_LEVEL.to_owned()),
+            );
+            if let Some(ref body) = ph.trimmed_body {
+                hit_map.insert("body".to_owned(), JsonValue::Str(body.clone()));
+            }
+            hits_json.push(JsonValue::Object(hit_map));
+        }
+
+        let sess = self.session_state_mut(session_key);
+        let mut registered = 0u64;
+        for u in &urls_to_register {
+            if sess.allowlist.register_search_result_url(u).is_ok() {
+                registered += 1;
+            }
+        }
+
+        let diag_json: Vec<JsonValue> = rep
+            .diagnostics
+            .iter()
+            .map(|d| {
+                JsonValue::obj([
+                    ("provider_id", JsonValue::Str(d.provider_id.clone())),
+                    ("elapsed_us", JsonValue::Uint(d.elapsed_us)),
+                    ("hit_count", JsonValue::Uint(d.hit_count as u64)),
+                    (
+                        "error",
+                        d.error
+                            .as_ref()
+                            .map_or(JsonValue::Null, |e| JsonValue::Str(e.clone())),
+                    ),
+                ])
+            })
+            .collect();
+
+        Ok(JsonValue::obj([
+            ("query", JsonValue::Str(query)),
+            (
+                "providers_queried",
+                JsonValue::Uint(rep.providers_queried as u64),
+            ),
+            (
+                "providers_succeeded",
+                JsonValue::Uint(rep.providers_succeeded as u64),
+            ),
+            ("raw_hit_count", JsonValue::Uint(rep.raw_hit_count as u64)),
+            ("elapsed_us", JsonValue::Uint(rep.total_elapsed_us)),
+            (
+                "packed_tokens",
+                JsonValue::Uint(packed.packed_tokens as u64),
+            ),
+            ("packed_context", JsonValue::Str(packed.packed_context)),
+            ("session_registered_urls", JsonValue::Uint(registered)),
+            ("cached_to_l0", JsonValue::Uint(cached_to_l0 as u64)),
+            ("diagnostics", JsonValue::Array(diag_json)),
+            ("hits", JsonValue::Array(hits_json)),
         ]))
     }
 }
@@ -3341,5 +3786,215 @@ pub fn hot_reloaded_katakana_dispatcher(payload: &[u8]) -> usize {
 
         seark_io::registry::clear_readonly_tree(&root);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_l2_auto_confidence_shield_parallel_rrf_fallback_p6_and_l0_cache() {
+        use seark_core::l2_aggregator::L2RawHit;
+        use seark_io::l2_providers::L2ProviderSpec;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingMockL2 {
+            calls: AtomicUsize,
+        }
+
+        impl L2JsonExecutor for CountingMockL2 {
+            fn execute_provider(
+                &self,
+                spec: &L2ProviderSpec,
+                _query: &str,
+                _limit: usize,
+                _time_range: L2TimeRange,
+                _timeout_ms: u64,
+            ) -> Result<Vec<L2RawHit>, String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                match spec.id.as_str() {
+                    "wikipedia" => Ok(vec![L2RawHit {
+                        provider_id: "wikipedia".to_owned(),
+                        provider_weight_q16: 65_536,
+                        rank_1based: 1,
+                        url: "https://arxiv.org/abs/2405.12497".to_owned(),
+                        title: "RaBitQ: Quantizing High-Dimensional Vectors".to_owned(),
+                        snippet:
+                            "RaBitQ achieves sharp unbiased 1-bit asymmetric distance estimation."
+                                .to_owned(),
+                        published_epoch_days: Some(20_500),
+                        domain_tag: "wikipedia".to_owned(),
+                    }]),
+                    "hn-algolia" => Ok(vec![L2RawHit {
+                        provider_id: "hn-algolia".to_owned(),
+                        provider_weight_q16: 57_344,
+                        rank_1based: 1,
+                        url: "HTTPS://ARXIV.ORG:443/abs/2405.12497#sec1".to_owned(),
+                        title: "RaBitQ on Hacker News".to_owned(),
+                        snippet: "Consensus hit across 2nd JSON provider.".to_owned(),
+                        published_epoch_days: Some(20_500),
+                        domain_tag: "hn".to_owned(),
+                    }]),
+                    _ => Ok(Vec::new()),
+                }
+            }
+        }
+
+        let (srk_bytes, tb_bytes) = build_test_srk_bytes(true);
+        let view = SrkView::parse(&srk_bytes).unwrap();
+        let tb_view = TombstoneFileView::parse(&tb_bytes).unwrap();
+        let mount = PackMount::new(view, Vec::new(), Some(tb_view)).unwrap();
+        let desc = [MountedPackDescriptor {
+            label: "rust-std".to_owned(),
+            active_rev: Some("rev-001".to_owned()),
+            report: BundleVerifyReport {
+                pack_id_hash: xxh3_64(b"rust-std"),
+                model_id_hash: xxh3_64(b"m"),
+                base_docs: 2,
+                delta_count: 0,
+                delta_docs: 0,
+                deleted_docs: 1,
+                live_docs: 1,
+                compaction_needed: false,
+                elapsed_micros: 10,
+            },
+            mount,
+        }];
+
+        let mock_l2 = Arc::new(CountingMockL2 {
+            calls: AtomicUsize::new(0),
+        });
+        let cfg = McpServerConfig {
+            l2_mode: L2Mode::Auto,
+            l2_executor: Some(mock_l2.clone()),
+            ..McpServerConfig::default()
+        };
+        let mut engine = McpEngine::new(&desc, SearchKernels::default(), cfg, MockLiveFetcher);
+
+        // 1. Verify tools/list exposes 10 tools including `seark_l2_search`.
+        let list_resp = engine
+            .handle_raw_json(
+                "sess-l2",
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}",
+            )
+            .unwrap();
+        let tools_arr = list_resp
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(tools_arr.len(), 10);
+
+        // 2. High-confidence local `.srk` identifier query (`std::vec::Vec::push`) under `Auto`
+        //    must shield the query locally with ZERO L2 external calls!
+        let local_hit_resp = engine
+            .handle_raw_json(
+                "sess-l2",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_search\",\"arguments\":{\"query\":\"std::vec::Vec::push\",\"l2_mode\":\"auto\"}}}",
+            )
+            .unwrap();
+        let local_txt = local_hit_resp
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        let local_parsed = parse_json(local_txt).unwrap();
+        assert_eq!(
+            local_parsed
+                .get("l2_meta")
+                .and_then(|m| m.get("dispatched"))
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(mock_l2.calls.load(Ordering::SeqCst), 0);
+
+        // 3. Unindexed external topic query (`"quantum surface code rabitq paper"`) under `Auto`
+        //    triggers parallel L2 JSON fan-out, fuses Wikipedia + HN consensus, caps `budget_tokens`,
+        //    caches into L0 `.smem`, and registers canonical URL into P6 `SessionAllowlist`!
+        let l2_resp = engine
+            .handle_raw_json(
+                "sess-l2",
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_search\",\"arguments\":{\"query\":\"quantum surface code rabitq paper\",\"l2_mode\":\"auto\",\"l2_providers\":\"wikipedia,hn-algolia\",\"budget_tokens\":140,\"l2_cache_memory\":true}}}",
+            )
+            .unwrap();
+        let l2_txt = l2_resp
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        let l2_parsed = parse_json(l2_txt).unwrap();
+        assert_eq!(
+            l2_parsed
+                .get("l2_meta")
+                .and_then(|m| m.get("dispatched"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(mock_l2.calls.load(Ordering::SeqCst), 2);
+        assert!(
+            l2_parsed
+                .get("packed_tokens")
+                .and_then(JsonValue::as_u64)
+                .unwrap()
+                <= 140
+        );
+        let hits = l2_parsed.get("hits").and_then(JsonValue::as_array).unwrap();
+        assert!(!hits.is_empty());
+        assert_eq!(
+            hits[0].get("url").and_then(JsonValue::as_str),
+            Some("https://arxiv.org/abs/2405.12497")
+        );
+        assert_eq!(
+            hits[0].get("source_tier").and_then(JsonValue::as_str),
+            Some("l2_web_json")
+        );
+        assert_eq!(
+            hits[0].get("trust_level").and_then(JsonValue::as_str),
+            Some("untrusted_external_web")
+        );
+
+        // 4. P6 `seark_read_page` immediately authorizes the newly discovered L2 canonical URL!
+        let page_resp = engine
+            .handle_raw_json(
+                "sess-l2",
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_read_page\",\"arguments\":{\"url\":\"https://arxiv.org/abs/2405.12497\"}}}",
+            )
+            .unwrap();
+        assert_eq!(
+            page_resp
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+
+        // 5. Subsequent strictly offline (`l2_mode: "off"`) query now hits the cached L0 `.smem` entry!
+        let prev_calls = mock_l2.calls.load(Ordering::SeqCst);
+        let cached_resp = engine
+            .handle_raw_json(
+                "sess-l2",
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_search\",\"arguments\":{\"query\":\"RaBitQ unbiased asymmetric distance\",\"l2_mode\":\"off\"}}}",
+            )
+            .unwrap();
+        let cached_txt = cached_resp
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        let cached_parsed = parse_json(cached_txt).unwrap();
+        assert_eq!(mock_l2.calls.load(Ordering::SeqCst), prev_calls);
+        let chits = cached_parsed
+            .get("hits")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(
+            chits[0].get("source_tier").and_then(JsonValue::as_str),
+            Some("l0_memory")
+        );
     }
 }

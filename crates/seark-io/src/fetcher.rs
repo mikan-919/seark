@@ -32,7 +32,11 @@ pub const DEFAULT_MAX_CHARS: usize = 4_000;
 pub const UNTRUSTED_EXTERNAL_TRUST_LEVEL: &str = "untrusted_external";
 
 const USER_AGENT_TOKEN: &str = "seark";
-const USER_AGENT_HEADER: &str = "seark/0.1 (+https://github.com/mikan-919/seark)";
+const USER_AGENT_HEADER: &str = concat!(
+    "seark/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/mikan-919/seark)"
+);
 
 /// Errors produced by the P5/P6 Grounding Fetcher.
 #[derive(Debug)]
@@ -270,6 +274,38 @@ pub trait HttpTransport {
         path_and_query: &str,
         max_bytes: usize,
     ) -> Result<RawHttpResponse, FetchError>;
+
+    /// Executes an HTTP/1.1 request (`GET` or `POST`) with optional custom headers and payload
+    /// strictly against a P5-verified `(ApprovedAddr, VerifiedHost)` pair.
+    #[allow(clippy::too_many_arguments)]
+    fn request(
+        &self,
+        method: &str,
+        addr: ApprovedAddr,
+        host: &VerifiedHost,
+        scheme: &str,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        max_bytes: usize,
+    ) -> Result<RawHttpResponse, FetchError> {
+        if method.eq_ignore_ascii_case("GET") && extra_headers.is_empty() && body.is_none() {
+            return self.get(addr, host, scheme, path_and_query, max_bytes);
+        }
+        let _ = (
+            method,
+            addr,
+            host,
+            scheme,
+            path_and_query,
+            extra_headers,
+            body,
+            max_bytes,
+        );
+        Err(FetchError::MalformedHttpResponse(
+            "custom HTTP method or headers not supported by transport",
+        ))
+    }
 }
 
 fn shared_tls_config() -> &'static Arc<ClientConfig> {
@@ -323,6 +359,45 @@ impl HttpTransport for StdHttpTransport {
         path_and_query: &str,
         max_bytes: usize,
     ) -> Result<RawHttpResponse, FetchError> {
+        self.request(
+            "GET",
+            addr,
+            host,
+            scheme,
+            path_and_query,
+            &[],
+            None,
+            max_bytes,
+        )
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        addr: ApprovedAddr,
+        host: &VerifiedHost,
+        scheme: &str,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        max_bytes: usize,
+    ) -> Result<RawHttpResponse, FetchError> {
+        if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("POST") {
+            return Err(FetchError::MalformedHttpResponse(
+                "only GET and POST methods are permitted",
+            ));
+        }
+        for &(hk, hv) in extra_headers {
+            if hk.is_empty()
+                || hk.bytes().any(|b| b == b'\r' || b == b'\n' || b == b':')
+                || hv.bytes().any(|b| b == b'\r' || b == b'\n')
+            {
+                return Err(FetchError::MalformedHttpResponse(
+                    "invalid HTTP header name or CRLF injection attempt",
+                ));
+            }
+        }
+
         let cap = max_bytes.min(MAX_REGISTRY_ARTIFACT_BYTES);
         let mut stream = TcpStream::connect_timeout(&addr.socket_addr(), self.connect_timeout)?;
         stream.set_read_timeout(Some(self.read_timeout))?;
@@ -334,9 +409,32 @@ impl HttpTransport for StdHttpTransport {
         } else {
             format!("{}:{}", host.as_str(), addr.port())
         };
-        let req = format!(
-            "GET {path_and_query} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: {USER_AGENT_HEADER}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+
+        let has_custom_accept = extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("accept"));
+        let upper_method = if method.eq_ignore_ascii_case("POST") {
+            "POST"
+        } else {
+            "GET"
+        };
+
+        let mut req = format!(
+            "{upper_method} {path_and_query} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: {USER_AGENT_HEADER}\r\n"
         );
+        if !has_custom_accept {
+            req.push_str("Accept: */*\r\n");
+        }
+        for &(hk, hv) in extra_headers {
+            req.push_str(hk);
+            req.push_str(": ");
+            req.push_str(hv);
+            req.push_str("\r\n");
+        }
+        if let Some(payload) = body {
+            req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+        }
+        req.push_str("Accept-Encoding: identity\r\nConnection: close\r\n\r\n");
 
         if scheme == "https" {
             let sni = ServerName::try_from(host.as_str().to_owned()).map_err(|e| {
@@ -346,10 +444,16 @@ impl HttpTransport for StdHttpTransport {
                 .map_err(|e| FetchError::Tls(e.to_string()))?;
             let mut tls_stream = StreamOwned::new(conn, stream);
             tls_stream.write_all(req.as_bytes())?;
+            if let Some(payload) = body {
+                tls_stream.write_all(payload)?;
+            }
             tls_stream.flush()?;
             read_raw_http_response(tls_stream, cap)
         } else {
             stream.write_all(req.as_bytes())?;
+            if let Some(payload) = body {
+                stream.write_all(payload)?;
+            }
             stream.flush()?;
             read_raw_http_response(stream, cap)
         }
@@ -991,6 +1095,60 @@ impl<R: DnsResolver, T: HttpTransport> GroundingFetcher<R, T> {
         max_bytes: usize,
     ) -> Result<Vec<u8>, FetchError> {
         self.fetch_registry_bytes(raw_url, max_bytes.min(HARD_MAX_FETCH_BYTES))
+    }
+
+    /// Executes a structured JSON API request (`GET` or `POST`) up to [`HARD_MAX_FETCH_BYTES`],
+    /// enforcing full P5 DNS SSRF verification and HTTPS scheme-downgrade protection on every hop.
+    pub fn request_json_bytes(
+        &mut self,
+        method: &str,
+        raw_url: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, FetchError> {
+        let cap = max_bytes.clamp(1024, HARD_MAX_FETCH_BYTES);
+        let mut current = parse_http_url(raw_url)?;
+        let mut cur_method = method;
+        let mut cur_body = body;
+
+        for hop in 0..=MAX_REDIRECT_HOPS {
+            let vhost = VerifiedHost::try_new(&current.host)?;
+            let ips = self.resolver.resolve(&vhost, current.port)?;
+            let approved_addrs = approve_all_resolved_ips(&ips, current.port)?;
+            let addr = approved_addrs[0];
+
+            let resp = self.transport.request(
+                cur_method,
+                addr,
+                &vhost,
+                &current.scheme,
+                &current.path_and_query,
+                extra_headers,
+                cur_body,
+                cap,
+            )?;
+
+            if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+                if hop == MAX_REDIRECT_HOPS {
+                    return Err(FetchError::TooManyRedirects(MAX_REDIRECT_HOPS));
+                }
+                let loc = resp
+                    .header("location")
+                    .ok_or(FetchError::MissingRedirectLocation)?;
+                current = resolve_redirect_location(&current, loc)?;
+                if matches!(resp.status, 301..=303) {
+                    cur_method = "GET";
+                    cur_body = None;
+                }
+                continue;
+            }
+            if !(200..300).contains(&resp.status) {
+                return Err(FetchError::HttpStatus(resp.status));
+            }
+            return Ok(resp.body);
+        }
+        Err(FetchError::TooManyRedirects(MAX_REDIRECT_HOPS))
     }
 
     /// Fetches signed/BLAKE3-pinned registry artifacts up to [`MAX_REGISTRY_ARTIFACT_BYTES`] (512 MiB),
