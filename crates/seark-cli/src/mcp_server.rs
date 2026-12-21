@@ -3,11 +3,11 @@
 //! server enforcing P2 (`OverlayTombstones::admit`) and P6 (`SessionApprovedUrl`)
 //! proof witnesses (`#![forbid(unsafe_code)]`, `std`-only).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use seark_core::budget::{
     BudgetPackConfig, DEFAULT_SESSION_SEEN_DOCS_CAPACITY, SessionSeenDocs, estimate_tokens,
@@ -28,15 +28,19 @@ use seark_core::mcp_session::{
 use seark_core::section_codec::{
     DecodedDocMeta, MetaSectionView, canonicalize_url_key_hash, decode_body_chunk,
 };
-use seark_core::srk_format::SectionKind;
-use seark_core::tombstone::DocRef;
-use seark_io::BundleVerifyReport;
+use seark_core::srk_format::{SectionKind, SrkView};
+use seark_core::tombstone::{DocRef, TombstoneFileView};
+use seark_core::worktree_lsm::{WORKTREE_DEFAULT_DENSE_DIM, is_workspace_code_url};
 use seark_io::fetcher::{FetchOptions, GroundingFetcher};
 use seark_io::memory_store::{
     DiskPromoteConfig, current_epoch_secs, promote_l0_to_standalone_srk, promote_l0_to_store_pack,
     save_memory_store_atomic,
 };
 use seark_io::workspace_hints::WorkspaceHints;
+use seark_io::worktree_sync::{
+    WorktreeSyncOptions, WorktreeSyncReport, open_worktree_pack_fast, sync_worktree_pack,
+};
+use seark_io::{BundleVerifyReport, VerifiedPackBundle};
 
 use crate::json_rpc::{
     JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
@@ -135,6 +139,10 @@ pub struct McpServerConfig {
     pub memory_path: Option<PathBuf>,
     pub store_dir: Option<PathBuf>,
     pub initial_memory: Option<L0MemoryStore>,
+    pub workspace_code_dir: Option<PathBuf>,
+    pub workspace_auto_sync: bool,
+    pub workspace_dense_dim: u16,
+    pub workspace_debounce_ms: u64,
 }
 
 impl Default for McpServerConfig {
@@ -150,20 +158,66 @@ impl Default for McpServerConfig {
             memory_path: None,
             store_dir: None,
             initial_memory: None,
+            workspace_code_dir: None,
+            workspace_auto_sync: true,
+            workspace_dense_dim: WORKTREE_DEFAULT_DENSE_DIM,
+            workspace_debounce_ms: 250,
         }
     }
+}
+
+struct OwnedWorktreePack {
+    pack_id: String,
+    active_rev: String,
+    bundle: VerifiedPackBundle,
 }
 
 struct McpSessionState {
     allowlist: SessionAllowlist,
     seen_docs: SessionSeenDocs,
+    approved_workspace_urls: BTreeSet<String>,
+    workspace_url_order: VecDeque<String>,
+}
+
+impl McpSessionState {
+    fn register_workspace_url(&mut self, raw_url: &str, capacity: usize) -> bool {
+        if !is_workspace_code_url(raw_url) {
+            return false;
+        }
+        let base = raw_url.split('#').next().unwrap_or(raw_url).trim();
+        if base.is_empty() {
+            return false;
+        }
+        if self.approved_workspace_urls.contains(base) {
+            return true;
+        }
+        let cap = capacity.max(1);
+        while self.approved_workspace_urls.len() >= cap {
+            if let Some(oldest) = self.workspace_url_order.pop_front() {
+                self.approved_workspace_urls.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.approved_workspace_urls.insert(base.to_owned());
+        self.workspace_url_order.push_back(base.to_owned());
+        true
+    }
+
+    fn is_workspace_url_approved(&self, raw_url: &str) -> bool {
+        let base = raw_url.split('#').next().unwrap_or(raw_url).trim();
+        self.approved_workspace_urls.contains(base)
+    }
 }
 
 /// Stateful MCP request processor maintaining bounded per-session P6 URL allowlists,
-/// P7 seen-chunk delta deduplication state, and verified L0 working memory (`.smem`).
+/// P7 seen-chunk delta deduplication state, verified L0 working memory (`.smem`),
+/// and hot-reloadable Tier-1 Live Git Worktree LSM packs (`.swst` + `base/delta .srk`).
 pub struct McpEngine<'a, F: McpPageFetcher> {
     packs: &'a [MountedPackDescriptor<'a>],
     mount_slice: Vec<PackMount<'a>>,
+    worktree_pack: Option<OwnedWorktreePack>,
+    last_worktree_sync: Option<Instant>,
     l0_memory: L0MemoryStore,
     kernels: SearchKernels<'a>,
     config: McpServerConfig,
@@ -186,9 +240,22 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             .initial_memory
             .take()
             .unwrap_or_else(|| L0MemoryStore::new("mcp-default"));
+        let initial_worktree =
+            match (&config.workspace_code_dir, &config.store_dir) {
+                (Some(ws_dir), Some(s_dir)) => open_worktree_pack_fast(ws_dir, s_dir, None)
+                    .ok()
+                    .map(|m| OwnedWorktreePack {
+                        pack_id: m.pack_id,
+                        active_rev: m.active_rev.rev,
+                        bundle: m.bundle,
+                    }),
+                _ => None,
+            };
         Self {
             packs,
             mount_slice,
+            worktree_pack: initial_worktree,
+            last_worktree_sync: None,
             l0_memory,
             kernels,
             config,
@@ -197,6 +264,64 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             session_order: VecDeque::new(),
             next_session_nonce: 1,
         }
+    }
+
+    /// Runs incremental worktree LSM sync and hot-reloads `self.worktree_pack` if `ACTIVE_REV` advanced.
+    pub fn refresh_worktree_pack(
+        &mut self,
+        force_rebuild: bool,
+        force_compact: bool,
+        force_hash_check: bool,
+    ) -> Result<WorktreeSyncReport, String> {
+        let ws_dir = self.config.workspace_code_dir.as_ref().ok_or_else(|| {
+            "live workspace code indexing is not enabled (launch with 'seark mcp --workspace-code')"
+                .to_owned()
+        })?;
+        let store_dir = self.config.store_dir.as_ref().ok_or_else(|| {
+            "store_dir is not configured on McpServerConfig for workspace code sync".to_owned()
+        })?;
+        let opts = WorktreeSyncOptions {
+            dense_dim: self.config.workspace_dense_dim,
+            force_rebuild,
+            force_compact,
+            force_hash_check,
+            auto_compact: true,
+            ..WorktreeSyncOptions::default()
+        };
+        let rep = sync_worktree_pack(ws_dir, store_dir, &opts).map_err(|e| e.to_string())?;
+        let need_remount = self
+            .worktree_pack
+            .as_ref()
+            .is_none_or(|cur| cur.active_rev != rep.active_rev);
+        if need_remount {
+            let mounted = open_worktree_pack_fast(ws_dir, store_dir, None)
+                .map_err(|e| format!("failed to hot-mount refreshed worktree pack: {e}"))?;
+            self.worktree_pack = Some(OwnedWorktreePack {
+                pack_id: mounted.pack_id,
+                active_rev: mounted.active_rev.rev,
+                bundle: mounted.bundle,
+            });
+        }
+        self.last_worktree_sync = Some(Instant::now());
+        Ok(rep)
+    }
+
+    fn auto_refresh_worktree_if_due(&mut self) -> Result<(), String> {
+        if self.config.workspace_code_dir.is_none()
+            || self.config.store_dir.is_none()
+            || !self.config.workspace_auto_sync
+        {
+            return Ok(());
+        }
+        let debounce = Duration::from_millis(self.config.workspace_debounce_ms);
+        let due = self.worktree_pack.is_none()
+            || self
+                .last_worktree_sync
+                .is_none_or(|last| last.elapsed() >= debounce);
+        if due {
+            let _ = self.refresh_worktree_pack(false, false, false)?;
+        }
+        Ok(())
     }
 
     fn effective_now_secs(&self) -> u64 {
@@ -242,6 +367,8 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                 McpSessionState {
                     allowlist: SessionAllowlist::new(sid, self.config.allowlist_capacity),
                     seen_docs: SessionSeenDocs::new(DEFAULT_SESSION_SEEN_DOCS_CAPACITY),
+                    approved_workspace_urls: BTreeSet::new(),
+                    workspace_url_order: VecDeque::new(),
                 },
             );
             self.session_order.push_back(session_key.to_owned());
@@ -608,6 +735,34 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                 ]),
                 &[],
             ),
+            tool_schema(
+                "seark_workspace_sync",
+                "Incrementally synchronizes the configured local Git worktree into a Tier-1 3-generation LSM .srk pack (.swst v1 manifest + base.srk + delta-NNNN.srk + complement tombstones.bin + automatic 15% lossless compaction) and hot-reloads it in place.",
+                JsonValue::obj([
+                    (
+                        "force_rebuild",
+                        prop_schema(
+                            "boolean",
+                            "If true, discards existing deltas and rebuilds generation-0 base.srk from scratch (default false)",
+                        ),
+                    ),
+                    (
+                        "force_compact",
+                        prop_schema(
+                            "boolean",
+                            "If true, forces lossless compaction into generation-0 base.srk even below the 15% threshold (default false)",
+                        ),
+                    ),
+                    (
+                        "force_hash_check",
+                        prop_schema(
+                            "boolean",
+                            "If true, re-verifies BLAKE3 content hashes even when (mtime_secs, byte_len) matches .swst (default false)",
+                        ),
+                    ),
+                ]),
+                &[],
+            ),
         ];
         JsonValue::obj([("tools", JsonValue::Array(tools))])
     }
@@ -640,6 +795,7 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             "seark_memory_delete" | "memory_delete" => self.tool_memory_delete(&args),
             "seark_memory_status" | "memory_status" => Ok(self.tool_memory_status(&args)),
             "seark_memory_promote" | "memory_promote" => self.tool_memory_promote(&args),
+            "seark_workspace_sync" | "workspace_sync" => self.tool_workspace_sync(&args),
             _ => {
                 return jsonrpc_err(
                     id,
@@ -668,12 +824,15 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             .ok_or_else(|| "missing non-empty 'query' string".to_owned())?
             .to_owned();
 
+        self.auto_refresh_worktree_if_due()?;
+
         let now_secs = self.effective_now_secs();
         let has_live_l0 =
             self.config.memory_enabled && self.l0_memory.stats(now_secs).live_entries > 0;
-        if self.mount_slice.is_empty() && !has_live_l0 {
+        if self.mount_slice.is_empty() && self.worktree_pack.is_none() && !has_live_l0 {
             return Err(
-                "no .srk packs or live L0 working-memory entries are currently mounted".to_owned(),
+                "no .srk packs, workspace LSM pack, or live L0 working-memory entries are currently mounted"
+                    .to_owned(),
             );
         }
 
@@ -735,7 +894,7 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             preferred_scope_tag,
         };
 
-        let l1_resp = if self.mount_slice.is_empty() {
+        let l1_resp = if self.mount_slice.is_empty() && self.worktree_pack.is_none() {
             SearchResponse {
                 hits: Vec::new(),
                 live_candidate_count: 0,
@@ -743,6 +902,13 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                 should_fallback_to_l2: true,
                 timings: SearchTimings::default(),
             }
+        } else if let Some(ref wp) = self.worktree_pack {
+            let ws_mount = mount_verified_bundle_fast(&wp.bundle)?;
+            let mut combined = Vec::with_capacity(1 + self.mount_slice.len());
+            combined.push(ws_mount);
+            combined.extend(self.mount_slice.iter().cloned());
+            search_packs_with_kernels(&combined, &search_params, self.kernels)
+                .map_err(|e| format!("L1 search failed: {e}"))?
         } else {
             search_packs_with_kernels(&self.mount_slice, &search_params, self.kernels)
                 .map_err(|e| format!("L1 search failed: {e}"))?
@@ -830,18 +996,30 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                 JsonValue::Uint(u64::from(dref.local_doc_id)),
             );
             let from_l0 = is_l0_memory_hit(h);
+            let from_ws = !from_l0 && is_workspace_code_url(&h.meta.url);
             if from_l0 && !ph.already_seen_in_session {
                 let _ = self.l0_memory.reinforce_slot(dref.local_doc_id, now_secs);
             }
             hit_map.insert(
                 "source_tier".to_owned(),
-                JsonValue::Str(if from_l0 { "l0_memory" } else { "l1_pack" }.to_owned()),
+                JsonValue::Str(
+                    if from_l0 {
+                        "l0_memory"
+                    } else if from_ws {
+                        "workspace_code"
+                    } else {
+                        "l1_pack"
+                    }
+                    .to_owned(),
+                ),
             );
             hit_map.insert(
                 "trust_level".to_owned(),
                 JsonValue::Str(
                     if from_l0 {
                         "verified_l0_memory"
+                    } else if from_ws {
+                        "verified_workspace_code"
                     } else {
                         "verified_local_pack"
                     }
@@ -857,11 +1035,16 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             hits_json.push(JsonValue::Object(hit_map));
         }
 
-        // Register all canonical HTTP(S) hit URLs in this session's P6 allowlist.
+        // Register all canonical HTTP(S) and `seark://workspace/...` hit URLs in this session's P6 allowlist.
+        let cap = self.config.allowlist_capacity;
         let sess = self.session_state_mut(session_key);
         let mut registered = 0u64;
         for u in &urls_to_register {
-            if sess.allowlist.register_search_result_url(u).is_ok() {
+            if is_workspace_code_url(u) {
+                if sess.register_workspace_url(u, cap) {
+                    registered += 1;
+                }
+            } else if sess.allowlist.register_search_result_url(u).is_ok() {
                 registered += 1;
             }
         }
@@ -962,59 +1145,28 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                 }
             }
 
+            if let Some(ref wp) = self.worktree_pack {
+                let ws_mount = mount_verified_bundle_fast(&wp.bundle)?;
+                if let Some(found) = find_live_chunk_by_url(
+                    &ws_mount,
+                    &target_norm,
+                    explicit_anchor,
+                    max_chars,
+                    budget_tokens,
+                )? {
+                    return Ok(found);
+                }
+            }
+
             for desc in self.packs {
-                for g_view in &desc.mount.generations {
-                    let hdr = g_view.header();
-                    let Some(meta_slice) = g_view
-                        .section_slice(SectionKind::CompactMetadata)
-                        .map_err(|e| e.to_string())?
-                    else {
-                        continue;
-                    };
-                    let meta_view =
-                        MetaSectionView::parse(meta_slice).map_err(|e| e.to_string())?;
-                    for doc_id in 0..hdr.num_docs {
-                        // P2 mandatory live admission gate!
-                        if desc
-                            .mount
-                            .tombstones
-                            .admit(DocRef {
-                                gen_id: hdr.generation_id,
-                                local_doc_id: doc_id,
-                            })
-                            .is_none()
-                        {
-                            continue;
-                        }
-                        let meta = meta_view
-                            .decode_doc_meta(doc_id)
-                            .map_err(|e| e.to_string())?;
-                        let doc_norm = canonicalize_http_url(&meta.url)
-                            .unwrap_or_else(|_| meta.url.to_ascii_lowercase());
-                        if doc_norm == target_norm
-                            && (explicit_anchor.is_empty() || meta.anchor == explicit_anchor)
-                        {
-                            let body = if let Some(bs) = g_view
-                                .section_slice(SectionKind::BodyChunks)
-                                .map_err(|e| e.to_string())?
-                            {
-                                let char_capped = truncate_utf8(
-                                    &decode_body_chunk(bs, doc_id).map_err(|e| e.to_string())?,
-                                    max_chars,
-                                );
-                                Some(apply_optional_token_budget(char_capped, budget_tokens))
-                            } else {
-                                None
-                            };
-                            return Ok(format_chunk_json(
-                                desc.mount.pack_id_hash,
-                                hdr.generation_id,
-                                doc_id,
-                                &meta,
-                                body,
-                            ));
-                        }
-                    }
+                if let Some(found) = find_live_chunk_by_url(
+                    &desc.mount,
+                    &target_norm,
+                    explicit_anchor,
+                    max_chars,
+                    budget_tokens,
+                )? {
+                    return Ok(found);
                 }
             }
             return Err("no live (non-tombstoned) chunk matched requested URL".to_owned());
@@ -1073,53 +1225,31 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             );
         }
 
-        for desc in self.packs {
-            if let Some(wanted) = pack_hash_opt
-                && desc.mount.pack_id_hash != wanted
-            {
-                continue;
+        if let Some(ref wp) = self.worktree_pack {
+            let ws_mount = mount_verified_bundle_fast(&wp.bundle)?;
+            if let Some(found) = find_live_chunk_by_id(
+                &ws_mount,
+                pack_hash_opt,
+                gen_id,
+                local_doc_id,
+                max_chars,
+                budget_tokens,
+            )? {
+                return Ok(found);
             }
-            // P2 mandatory live admission gate!
-            let Some(live_ref) = desc.mount.tombstones.admit(DocRef {
+        }
+
+        for desc in self.packs {
+            if let Some(found) = find_live_chunk_by_id(
+                &desc.mount,
+                pack_hash_opt,
                 gen_id,
                 local_doc_id,
-            }) else {
-                continue;
-            };
-            let Some(g_view) = desc
-                .mount
-                .generations
-                .iter()
-                .find(|g| g.header().generation_id == live_ref.get().gen_id)
-            else {
-                continue;
-            };
-            let meta_slice = g_view
-                .section_slice(SectionKind::CompactMetadata)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "pack missing CompactMetadata section".to_owned())?;
-            let meta = MetaSectionView::parse(meta_slice)
-                .and_then(|mv| mv.decode_doc_meta(local_doc_id))
-                .map_err(|e| e.to_string())?;
-            let body = if let Some(bs) = g_view
-                .section_slice(SectionKind::BodyChunks)
-                .map_err(|e| e.to_string())?
-            {
-                let char_capped = truncate_utf8(
-                    &decode_body_chunk(bs, local_doc_id).map_err(|e| e.to_string())?,
-                    max_chars,
-                );
-                Some(apply_optional_token_budget(char_capped, budget_tokens))
-            } else {
-                None
-            };
-            return Ok(format_chunk_json(
-                desc.mount.pack_id_hash,
-                gen_id,
-                local_doc_id,
-                &meta,
-                body,
-            ));
+                max_chars,
+                budget_tokens,
+            )? {
+                return Ok(found);
+            }
         }
 
         Err("P2 tombstone exclusion: requested document is deleted or does not exist".to_owned())
@@ -1156,6 +1286,41 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             .get("prefer_offline")
             .and_then(JsonValue::as_bool)
             .unwrap_or(true);
+
+        // Workspace Tier-1 `seark://workspace/...` offline P6-gated code reader:
+        if is_workspace_code_url(raw_url) {
+            let base_ws_url = raw_url.split('#').next().unwrap_or(raw_url).trim();
+            if !self
+                .session_state_mut(session_key)
+                .is_workspace_url_approved(base_ws_url)
+            {
+                return Err(format!(
+                    "P6 session allowlist violation: workspace URL '{base_ws_url}' was not returned by seark_search in this session"
+                ));
+            }
+            if let Some((title, assembled, chunk_count)) =
+                self.try_read_workspace_page(base_ws_url, anchor_opt.as_deref(), max_chars)?
+            {
+                let content = apply_optional_token_budget(assembled, budget_tokens);
+                let content_tokens = estimate_tokens(&content) as u64;
+                return Ok(JsonValue::obj([
+                    ("url", JsonValue::Str(base_ws_url.to_owned())),
+                    ("anchor", JsonValue::Str(anchor_opt.unwrap_or_default())),
+                    ("title", JsonValue::Str(title)),
+                    ("source", JsonValue::Str("local_workspace_lsm".to_owned())),
+                    (
+                        "trust_level",
+                        JsonValue::Str("verified_workspace_code".to_owned()),
+                    ),
+                    ("chunks_merged", JsonValue::Uint(chunk_count as u64)),
+                    ("content_tokens", JsonValue::Uint(content_tokens)),
+                    ("content", JsonValue::Str(content)),
+                ]));
+            }
+            return Err(format!(
+                "P2 tombstone exclusion: workspace file '{base_ws_url}' has no live chunks"
+            ));
+        }
 
         // P6 MANDATORY WITNESS GATE: Reject any URL not registered by `seark_search` in this session!
         let approved: SessionApprovedUrl = self
@@ -1294,8 +1459,100 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
         Ok(Some((title, truncate_utf8(&combined, max_chars), count)))
     }
 
+    fn try_read_workspace_page(
+        &self,
+        base_ws_url: &str,
+        anchor: Option<&str>,
+        max_chars: usize,
+    ) -> Result<Option<(String, String, usize)>, String> {
+        let mut exact_matches: Vec<(String, String)> = Vec::new();
+        let mut page_matches: Vec<(String, String)> = Vec::new();
+
+        if let Some(ref wp) = self.worktree_pack {
+            let ws_mount = mount_verified_bundle_fast(&wp.bundle)?;
+            collect_live_chunks_for_exact_url(
+                &ws_mount,
+                base_ws_url,
+                anchor,
+                &mut exact_matches,
+                &mut page_matches,
+            )?;
+        }
+        for desc in self.packs {
+            collect_live_chunks_for_exact_url(
+                &desc.mount,
+                base_ws_url,
+                anchor,
+                &mut exact_matches,
+                &mut page_matches,
+            )?;
+        }
+
+        let chosen = if !exact_matches.is_empty() {
+            exact_matches
+        } else if anchor.is_none_or(str::is_empty) && !page_matches.is_empty() {
+            page_matches
+        } else {
+            return Ok(None);
+        };
+
+        let title = chosen[0].0.clone();
+        let count = chosen.len();
+        let mut combined = String::new();
+        for (idx, (_, b)) in chosen.into_iter().enumerate() {
+            if idx > 0 {
+                combined.push('\n');
+            }
+            combined.push_str(&b);
+            if combined.chars().count() >= max_chars {
+                break;
+            }
+        }
+        Ok(Some((title, truncate_utf8(&combined, max_chars), count)))
+    }
+
     fn tool_pack_status(&mut self, session_key: &str) -> JsonValue {
-        let mut pack_items = Vec::with_capacity(self.packs.len());
+        let mut pack_items =
+            Vec::with_capacity(self.packs.len() + usize::from(self.worktree_pack.is_some()));
+        let ws_status_json = if let Some(ref wp) = self.worktree_pack {
+            let rep = wp.bundle.report();
+            pack_items.push(JsonValue::obj([
+                ("label", JsonValue::Str(wp.pack_id.clone())),
+                ("active_rev", JsonValue::Str(wp.active_rev.clone())),
+                (
+                    "pack_id_hash",
+                    JsonValue::Str(format!("{:016x}", rep.pack_id_hash)),
+                ),
+                ("base_docs", JsonValue::Uint(u64::from(rep.base_docs))),
+                ("delta_count", JsonValue::Uint(rep.delta_count as u64)),
+                ("delta_docs", JsonValue::Uint(rep.delta_docs)),
+                ("deleted_docs", JsonValue::Uint(rep.deleted_docs)),
+                ("live_docs", JsonValue::Uint(rep.live_docs)),
+                ("compaction_needed", JsonValue::Bool(rep.compaction_needed)),
+                ("has_body_chunks", JsonValue::Bool(true)),
+                ("has_fine_dense", JsonValue::Bool(true)),
+                ("dense_quant", JsonValue::Str("rabitq".to_owned())),
+                ("tier", JsonValue::Str("workspace_code".to_owned())),
+            ]));
+            JsonValue::obj([
+                ("enabled", JsonValue::Bool(true)),
+                ("mounted", JsonValue::Bool(true)),
+                ("pack_id", JsonValue::Str(wp.pack_id.clone())),
+                ("active_rev", JsonValue::Str(wp.active_rev.clone())),
+                ("live_docs", JsonValue::Uint(rep.live_docs)),
+                ("delta_count", JsonValue::Uint(rep.delta_count as u64)),
+                ("deleted_docs", JsonValue::Uint(rep.deleted_docs)),
+                ("compaction_needed", JsonValue::Bool(rep.compaction_needed)),
+            ])
+        } else {
+            JsonValue::obj([
+                (
+                    "enabled",
+                    JsonValue::Bool(self.config.workspace_code_dir.is_some()),
+                ),
+                ("mounted", JsonValue::Bool(false)),
+            ])
+        };
         for desc in self.packs {
             let base_hdr = desc.mount.generations.first().map(|g| g.header());
             let has_body = base_hdr.is_some_and(|h| h.flags.has_body_chunks());
@@ -1372,8 +1629,9 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
         let seen_len = sess.seen_docs.len() as u64;
 
         JsonValue::obj([
-            ("pack_count", JsonValue::Uint(self.packs.len() as u64)),
+            ("pack_count", JsonValue::Uint(pack_items.len() as u64)),
             ("packs", JsonValue::Array(pack_items)),
+            ("workspace_lsm", ws_status_json),
             (
                 "l0_memory",
                 JsonValue::obj([
@@ -1771,6 +2029,235 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             ("pruned_from_l0", JsonValue::Uint(pruned as u64)),
         ]))
     }
+
+    fn tool_workspace_sync(&mut self, args: &JsonValue) -> Result<JsonValue, String> {
+        let force_rebuild = args
+            .get("force_rebuild")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let force_compact = args
+            .get("force_compact")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let force_hash_check = args
+            .get("force_hash_check")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+
+        let rep = self.refresh_worktree_pack(force_rebuild, force_compact, force_hash_check)?;
+        Ok(JsonValue::obj([
+            ("pack_id", JsonValue::Str(rep.pack_id)),
+            ("scope_tag", JsonValue::Str(rep.scope_tag)),
+            ("active_rev", JsonValue::Str(rep.active_rev)),
+            ("sync_seq", JsonValue::Uint(rep.sync_seq)),
+            (
+                "generation_id",
+                JsonValue::Uint(u64::from(rep.generation_id)),
+            ),
+            ("delta_count", JsonValue::Uint(rep.delta_count as u64)),
+            ("indexed_files", JsonValue::Uint(rep.indexed_files as u64)),
+            (
+                "fast_unchanged_files",
+                JsonValue::Uint(rep.fast_unchanged_files as u64),
+            ),
+            (
+                "hash_unchanged_files",
+                JsonValue::Uint(rep.hash_unchanged_files as u64),
+            ),
+            (
+                "updated_or_added_files",
+                JsonValue::Uint(rep.updated_or_added_files as u64),
+            ),
+            ("deleted_files", JsonValue::Uint(rep.deleted_files as u64)),
+            ("live_docs", JsonValue::Uint(rep.live_docs)),
+            ("deleted_docs", JsonValue::Uint(rep.deleted_docs)),
+            ("compacted", JsonValue::Bool(rep.compacted)),
+            ("was_noop", JsonValue::Bool(rep.was_noop)),
+            ("elapsed_us", JsonValue::Uint(rep.elapsed_micros as u64)),
+        ]))
+    }
+}
+
+fn mount_verified_bundle_fast<'a>(bundle: &'a VerifiedPackBundle) -> Result<PackMount<'a>, String> {
+    let base_view = SrkView::parse_structural(bundle.base_bytes()).map_err(|e| e.to_string())?;
+    let mut delta_views = Vec::with_capacity(bundle.deltas().len());
+    for d in bundle.deltas() {
+        delta_views.push(SrkView::parse_structural(d.as_slice()).map_err(|e| e.to_string())?);
+    }
+    let tb_view = match bundle.tombstone_bytes() {
+        Some(tb) => Some(TombstoneFileView::parse(tb).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    PackMount::new(base_view, delta_views, tb_view).map_err(|e| e.to_string())
+}
+
+fn find_live_chunk_by_url(
+    mount: &PackMount<'_>,
+    target_norm: &str,
+    explicit_anchor: &str,
+    max_chars: usize,
+    budget_tokens: Option<usize>,
+) -> Result<Option<JsonValue>, String> {
+    for g_view in &mount.generations {
+        let hdr = g_view.header();
+        let Some(meta_slice) = g_view
+            .section_slice(SectionKind::CompactMetadata)
+            .map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+        let meta_view = MetaSectionView::parse(meta_slice).map_err(|e| e.to_string())?;
+        for doc_id in 0..hdr.num_docs {
+            if mount
+                .tombstones
+                .admit(DocRef {
+                    gen_id: hdr.generation_id,
+                    local_doc_id: doc_id,
+                })
+                .is_none()
+            {
+                continue;
+            }
+            let meta = meta_view
+                .decode_doc_meta(doc_id)
+                .map_err(|e| e.to_string())?;
+            let doc_norm =
+                canonicalize_http_url(&meta.url).unwrap_or_else(|_| meta.url.to_ascii_lowercase());
+            if doc_norm == target_norm
+                && (explicit_anchor.is_empty() || meta.anchor == explicit_anchor)
+            {
+                let body = if let Some(bs) = g_view
+                    .section_slice(SectionKind::BodyChunks)
+                    .map_err(|e| e.to_string())?
+                {
+                    let char_capped = truncate_utf8(
+                        &decode_body_chunk(bs, doc_id).map_err(|e| e.to_string())?,
+                        max_chars,
+                    );
+                    Some(apply_optional_token_budget(char_capped, budget_tokens))
+                } else {
+                    None
+                };
+                return Ok(Some(format_chunk_json(
+                    mount.pack_id_hash,
+                    hdr.generation_id,
+                    doc_id,
+                    &meta,
+                    body,
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn find_live_chunk_by_id(
+    mount: &PackMount<'_>,
+    pack_hash_opt: Option<u64>,
+    gen_id: u16,
+    local_doc_id: u32,
+    max_chars: usize,
+    budget_tokens: Option<usize>,
+) -> Result<Option<JsonValue>, String> {
+    if let Some(wanted) = pack_hash_opt
+        && mount.pack_id_hash != wanted
+    {
+        return Ok(None);
+    }
+    let Some(live_ref) = mount.tombstones.admit(DocRef {
+        gen_id,
+        local_doc_id,
+    }) else {
+        return Ok(None);
+    };
+    let Some(g_view) = mount
+        .generations
+        .iter()
+        .find(|g| g.header().generation_id == live_ref.get().gen_id)
+    else {
+        return Ok(None);
+    };
+    let meta_slice = g_view
+        .section_slice(SectionKind::CompactMetadata)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "pack missing CompactMetadata section".to_owned())?;
+    let meta = MetaSectionView::parse(meta_slice)
+        .and_then(|mv| mv.decode_doc_meta(local_doc_id))
+        .map_err(|e| e.to_string())?;
+    let body = if let Some(bs) = g_view
+        .section_slice(SectionKind::BodyChunks)
+        .map_err(|e| e.to_string())?
+    {
+        let char_capped = truncate_utf8(
+            &decode_body_chunk(bs, local_doc_id).map_err(|e| e.to_string())?,
+            max_chars,
+        );
+        Some(apply_optional_token_budget(char_capped, budget_tokens))
+    } else {
+        None
+    };
+    Ok(Some(format_chunk_json(
+        mount.pack_id_hash,
+        gen_id,
+        local_doc_id,
+        &meta,
+        body,
+    )))
+}
+
+fn collect_live_chunks_for_exact_url(
+    mount: &PackMount<'_>,
+    wanted_url: &str,
+    anchor: Option<&str>,
+    exact_matches: &mut Vec<(String, String)>,
+    page_matches: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    for g_view in &mount.generations {
+        let hdr = g_view.header();
+        if !hdr.flags.has_body_chunks() {
+            continue;
+        }
+        let Some(meta_slice) = g_view
+            .section_slice(SectionKind::CompactMetadata)
+            .map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+        let Some(body_slice) = g_view
+            .section_slice(SectionKind::BodyChunks)
+            .map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+        let meta_view = MetaSectionView::parse(meta_slice).map_err(|e| e.to_string())?;
+
+        for doc_id in 0..hdr.num_docs {
+            if mount
+                .tombstones
+                .admit(DocRef {
+                    gen_id: hdr.generation_id,
+                    local_doc_id: doc_id,
+                })
+                .is_none()
+            {
+                continue;
+            }
+            let meta = meta_view
+                .decode_doc_meta(doc_id)
+                .map_err(|e| e.to_string())?;
+            if meta.url != wanted_url {
+                continue;
+            }
+            let body = decode_body_chunk(body_slice, doc_id).map_err(|e| e.to_string())?;
+            if let Some(wanted_anc) = anchor.filter(|a| !a.is_empty())
+                && meta.anchor == wanted_anc
+            {
+                exact_matches.push((meta.title.clone(), body.clone()));
+            }
+            page_matches.push((meta.title, body));
+        }
+    }
+    Ok(())
 }
 
 fn format_chunk_json(
@@ -1780,6 +2267,13 @@ fn format_chunk_json(
     meta: &seark_core::section_codec::DecodedDocMeta,
     body: Option<String>,
 ) -> JsonValue {
+    let trust_level = if gen_id == L0_MEMORY_GEN_ID {
+        "verified_l0_memory"
+    } else if is_workspace_code_url(&meta.url) {
+        "verified_workspace_code"
+    } else {
+        "verified_local_pack"
+    };
     JsonValue::obj([
         (
             "pack_id_hash",
@@ -1793,10 +2287,7 @@ fn format_chunk_json(
         ("breadcrumb", JsonValue::Str(meta.breadcrumb.clone())),
         ("doc_type", JsonValue::Str(meta.doc_type.clone())),
         ("scope_tag", JsonValue::Str(meta.scope_tag.clone())),
-        (
-            "trust_level",
-            JsonValue::Str("verified_local_pack".to_owned()),
-        ),
+        ("trust_level", JsonValue::Str(trust_level.to_owned())),
         ("body", body.map_or(JsonValue::Null, JsonValue::Str)),
     ])
 }
@@ -2669,5 +3160,186 @@ mod tests {
             p_prom.get("pruned_from_l0").and_then(JsonValue::as_u64),
             Some(1)
         );
+    }
+
+    #[test]
+    fn mcp_live_worktree_auto_sync_katakana_hot_reload_p6_and_force_compact() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("seark_mcp_ws_{}_{nanos}", std::process::id()));
+        let ws_dir = root.join("live-proj");
+        let store_dir = root.join("store");
+        std::fs::create_dir_all(ws_dir.join("src")).unwrap();
+
+        std::fs::write(
+            ws_dir.join("src/router.rs"),
+            "\
+pub fn execute_hybrid_worktree_router(input: &str) -> usize {
+    input.len()
+}
+",
+        )
+        .unwrap();
+        // Put 10 live functions in `helper.rs` so editing `router.rs` (`1 / 11` = 9.1% < 15%)
+        // stays as an active `delta-0001.srk` generation until step 5's `force_compact: true`!
+        std::fs::write(
+            ws_dir.join("src/helper.rs"),
+            "\
+pub fn helper_stage_one() -> u32 { 1 }
+pub fn helper_stage_two() -> u32 { 2 }
+pub fn helper_stage_three() -> u32 { 3 }
+pub fn helper_stage_four() -> u32 { 4 }
+pub fn helper_stage_five() -> u32 { 5 }
+pub fn helper_stage_six() -> u32 { 6 }
+pub fn helper_stage_seven() -> u32 { 7 }
+pub fn helper_stage_eight() -> u32 { 8 }
+pub fn helper_stage_nine() -> u32 { 9 }
+pub fn helper_stage_ten() -> u32 { 10 }
+",
+        )
+        .unwrap();
+
+        let mut engine = McpEngine::new(
+            &[],
+            SearchKernels::default(),
+            McpServerConfig {
+                store_dir: Some(store_dir),
+                workspace_code_dir: Some(ws_dir.clone()),
+                workspace_auto_sync: true,
+                workspace_dense_dim: 64,
+                workspace_debounce_ms: 0,
+                ..McpServerConfig::default()
+            },
+            NoopOfflineFetcher,
+        );
+
+        // 1. P6 gate rejects `seark_read_page` on an unsearched `seark://workspace/...` URL!
+        let r_unauth = engine
+            .handle_raw_json(
+                "sess-ws",
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_read_page\",\"arguments\":{\"url\":\"seark://workspace/src/router.rs\"}}}",
+            )
+            .unwrap();
+        assert_eq!(
+            r_unauth
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        // 2. First `seark_search` in Katakana auto-syncs `gen = 0` and returns `workspace_code`!
+        let r_s1 = engine
+            .handle_raw_json(
+                "sess-ws",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_search\",\"arguments\":{\"query\":\"エクゼキュートハイブリッドワークツリールーター\"}}}",
+            )
+            .unwrap();
+        let t_s1 = r_s1
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        let p_s1 = parse_json(t_s1).unwrap();
+        let hits1 = p_s1.get("hits").and_then(JsonValue::as_array).unwrap();
+        assert!(!hits1.is_empty());
+        assert_eq!(
+            hits1[0].get("source_tier").and_then(JsonValue::as_str),
+            Some("workspace_code")
+        );
+        assert_eq!(
+            hits1[0].get("trust_level").and_then(JsonValue::as_str),
+            Some("verified_workspace_code")
+        );
+
+        // 3. `seark_read_page` on the returned `seark://workspace/src/router.rs` now succeeds offline!
+        let r_page = engine
+            .handle_raw_json(
+                "sess-ws",
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_read_page\",\"arguments\":{\"url\":\"seark://workspace/src/router.rs\"}}}",
+            )
+            .unwrap();
+        let t_page = r_page
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        assert!(t_page.contains("local_workspace_lsm"));
+        assert!(t_page.contains("execute_hybrid_worktree_router"));
+
+        // 4. Live-edit `src/router.rs` on disk -> next `seark_search` hot-reloads `delta-0001.srk`
+        //    and tombstones `execute_hybrid_worktree_router` without restarting MCP!
+        std::fs::write(
+            ws_dir.join("src/router.rs"),
+            "\
+pub fn hot_reloaded_katakana_dispatcher(payload: &[u8]) -> usize {
+    payload.len() + 7
+}
+",
+        )
+        .unwrap();
+
+        let r_s2 = engine
+            .handle_raw_json(
+                "sess-ws",
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_search\",\"arguments\":{\"query\":\"ホットリローデッドカタカナディスパッチャー\"}}}",
+            )
+            .unwrap();
+        let t_s2 = r_s2
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        let p_s2 = parse_json(t_s2).unwrap();
+        let hits2 = p_s2.get("hits").and_then(JsonValue::as_array).unwrap();
+        assert!(!hits2.is_empty());
+        assert_eq!(hits2[0].get("gen_id").and_then(JsonValue::as_u64), Some(1));
+        assert!(
+            hits2[0]
+                .get("title")
+                .and_then(JsonValue::as_str)
+                .unwrap()
+                .contains("hot_reloaded_katakana_dispatcher")
+        );
+
+        // 5. Explicit `seark_workspace_sync` with `force_compact: true` collapses `delta-0001.srk` -> `gen_id = 0`!
+        let r_sync = engine
+            .handle_raw_json(
+                "sess-ws",
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_workspace_sync\",\"arguments\":{\"force_compact\":true}}}",
+            )
+            .unwrap();
+        let t_sync = r_sync
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        let p_sync = parse_json(t_sync).unwrap();
+        assert_eq!(
+            p_sync.get("compacted").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            p_sync.get("generation_id").and_then(JsonValue::as_u64),
+            Some(0)
+        );
+
+        seark_io::registry::clear_readonly_tree(&root);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

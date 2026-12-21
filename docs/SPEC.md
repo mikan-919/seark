@@ -3,7 +3,7 @@
 - **対象実装言語**: Rust（Edition 2024、コア・ネットワーク・MCP クレート `#![forbid(unsafe_code)]`）＋ Kani Rust Verifier（有界モデル検査）
 - **対応プラットフォーム**: Linux（`x86_64` / `aarch64`、glibc & musl）、macOS（Apple Silicon `aarch64` / `x86_64`）、Windows（`x86_64` / `aarch64` MSVC）— C/OpenSSL 依存ゼロの単一静的バイナリ配布
 - **ライセンス**: `MIT OR Apache-2.0`（完全クリーンルーム設計）
-- **最終更新**: 2026-12-21（v0.3.0 Phase 2 実装完了: 自律 L0 ワーキングメモリ `.smem` v1・Q0.16 時間減衰 TTL & 強化カウンタ・L0→L1 `.srk` デルタ昇格 `seark memory promote`・MCP 自律記憶ツール群・Kani P1〜P8 全15証明完了）
+- **最終更新**: 2026-12-21（v0.4.0 Phase 3 実装完了: ライブ Git ワークツリー 3層 LSM 増分コードインデクサ `.swst` v1・`(mtime, byte_len)` 高速スキップ & `BLAKE3` 差分検知・補集合 `tombstones.bin` + 15% ロスレス自動コンパクション再マッピング・`seark workspace` / `--workspace-code` / `seark_workspace_sync` 全9 MCP ツール・Kani P1〜P9 全17証明完了）
 
 ## 1. プロジェクト概要とクリーンルーム原則
 
@@ -169,16 +169,17 @@ POSIX シンボリックリンクに依存せず、`ACTIVE_REV.tmp` への書き
 
 - `seark registry [list]`
 - `seark sync [<pack_id>...] [--pack <id>...] [--auto-compact]`
-- `seark search <query> [--packs <id_or_file,...>] [--memory <file.smem> | --no-memory] [--scope <tag>] [--workspace-hints] [--top-k 5] [--budget-tokens <N>] [--passthrough] [--min-score <0..1|q16>] [--compact-context] [--json]`
+- `seark workspace <sync|status> [--workspace-dir <dir>] [--store <store_dir>] [--force-rebuild] [--force-compact] [--force-hash] [--json]`
+- `seark search <query> [--packs <id_or_file,...>] [--memory <file.smem> | --no-memory] [--workspace-code] [--scope <tag>] [--workspace-hints] [--top-k 5] [--budget-tokens <N>] [--passthrough] [--min-score <0..1|q16>] [--compact-context] [--json]`
 - `seark memory <save|list|delete|gc|promote> [options]`
 - `seark fetch <url> [--anchor <id>] [--max-chars 4000]`
 - `seark pack build (--input <dir> | --rustdoc-html <dir>) --out <file.srk> [--mode embed_url_only|full_text] [--gen-id 0]`
 - `seark pack compact <base.srk> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] --out <new_base.srk> [--if-needed]`
 - `seark pack sign-catalog --seed-hex <64hex> [--key-id <8chars>] --in <catalog.toml> --out <catalog.toml.minisig>`
 - `seark verify <file.srk> [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--json]`
-- `seark mcp [--stdio | --http 127.0.0.1:29484] [--memory <file.smem> | --no-memory] [--workspace-hints]`（`seark_search`, `seark_read_chunk`, `seark_read_page` [P6 `SessionApprovedUrl` 必須], `seark_pack_status`, `seark_memory_save`, `seark_memory_delete`, `seark_memory_status`, `seark_memory_promote`）
+- `seark mcp [--stdio | --http 127.0.0.1:29484] [--memory <file.smem> | --no-memory] [--workspace-code] [--workspace-hints]`（`seark_search`, `seark_read_chunk`, `seark_read_page` [P6 `SessionApprovedUrl` 必須], `seark_pack_status`, `seark_memory_save`, `seark_memory_delete`, `seark_memory_status`, `seark_memory_promote`, `seark_workspace_sync`）
 
-## 8. Rust 型安全性＋Kani 形式検証設計（P1〜P8）
+## 8. Rust 型安全性＋Kani 形式検証設計（P1〜P9）
 
 | ID | 検証対象モジュール | 強制・証明する不変条件（Proof Obligation） |
 | :--- | :--- | :--- |
@@ -190,10 +191,12 @@ POSIX シンボリックリンクに依存せず、`ACTIVE_REV.tmp` への書き
 | **P6** | `seark_core::mcp_session` | セッション `search` 登録済み正規化 URL 以外から `SessionApprovedUrl` を構築不能であること |
 | **P7** | `seark_core::budget` | 任意の `budget_tokens` とチャンク配列に対し `used_tokens <= budget_tokens`・算術非オーバーフロー・`passthrough => 0 tokens`・UTF-8 トークン推定のプレフィックス単調性が常に成立すること |
 | **P8** | `seark_core::l0_memory` | Q0.16 TTL 減衰の非オーバーフロー・時間単調非増加・削除済み/期限切れ非 `pinned` スロットからの `LiveMemoryRef` 構築不能性・任意破損バイト列に対する `.smem` ヘッダ検証の非パニック性 |
+| **P9** | `seark_core::worktree_lsm` | 複数世代にわたる補集合 Tombstone 合成の文書数保存則（`live + deleted == total`）・削除漏れ/誤削除ゼロ・15% ロスレスコンパクション後の `gen_id = 0` 連続非重複再マッピング（P9a）、および任意破損 64B 入力に対する `.swst` v1 ヘッダ検証の算術非オーバーフロー・非パニック性（P9b） |
 
 ## 9. 段階的実装ロードマップ
 
 - **Milestone 0〜3 (完了)**: 形式検証済み `.srk` v1 パーサ/ビルダ・L1 3チャンネル検索・`seark-registry` + Hugging Face Hub 40文字 `hf_rev` 直結配布・ロスレス `.srk` コンパクション・Pure-Rust `rustls` SNI 分離 SSRF Fetcher & デュアルトランスポート MCP サーバー
 - **Phase 1 (`v0.2.0`, 完了)**: 辞書ゼロ Katakana ↔ ASCII 子音骨格クロススクリプト検索（Section 2/3/4/5 統合）・Unicode 文字種境界分割・厳密トークン予算パッキング `budget_tokens` / `0`-token `passthrough` / セッション重複排除 `dedup_session`・Kani P7 形式証明（全13ハーネス）
 - **Phase 2 (`v0.3.0`, 完了)**: 自律 L0 ワーキングメモリ `.smem` v1（CRC32C + BLAKE3 検証・Q0.16 TTL 減衰・強化カウンタ・L0+L1 統合検索・`delta-NNNN.srk` + `tombstones.bin` ロスレス昇格・MCP 8 ツール化）・Kani P8 形式証明（全15ハーネス）
-- **Phase 3〜4 (次段階)**: ライブ Git ワークツリー 3層 LSM 自動同期・外部 JSON 検索 API メタアグリゲータ（L2）
+- **Phase 3 (`v0.4.0`, 完了)**: ライブ Git ワークツリー 3層 LSM 増分インデクサ（`.swst` v1 `SRKWST\0\0` マニフェスト・多言語シンボル境界チャンカ・`(mtime, byte_len)` 高速スキップ & `BLAKE3` 変更検知・補集合 `tombstones.bin` + 15% ロスレス自動コンパクション再マッピング・`seark workspace` / `--workspace-code` / `seark_workspace_sync` 全9 MCP ツール）・Kani P9 形式証明（全17ハーネス）
+- **Phase 4 (次段階)**: 任意の外部 JSON 検索 API メタアグリゲータ（L2 フォールバック層）

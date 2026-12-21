@@ -9,6 +9,7 @@ pub mod memory_store;
 pub mod registry;
 pub mod rustdoc_ingest;
 pub mod workspace_hints;
+pub mod worktree_sync;
 
 use std::fmt;
 use std::fs::{self, File};

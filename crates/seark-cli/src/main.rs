@@ -39,6 +39,7 @@ use seark_core::section_codec::{
 use seark_core::srk_format::{DenseQuant, SectionKind, SrkFlags, SrkView};
 use seark_core::srk_writer::{SrkBuilder, SrkPackMeta, SrkSectionInput, encode_tombstone_bitset};
 use seark_core::tombstone::{TombstoneFileBuilder, TombstoneFileView};
+use seark_core::worktree_lsm::{WORKTREE_DEFAULT_DENSE_DIM, is_workspace_code_url};
 use seark_io::fetcher::{DEFAULT_MAX_CHARS, FetchOptions, GroundingFetcher};
 use seark_io::memory_store::{
     DiskPromoteConfig, current_epoch_secs, load_or_init_memory_store, promote_l0_to_standalone_srk,
@@ -51,6 +52,9 @@ use seark_io::registry::{
 };
 use seark_io::rustdoc_ingest::{RustdocIngestOptions, ingest_rustdoc_html_dir};
 use seark_io::workspace_hints::resolve_workspace_hints;
+use seark_io::worktree_sync::{
+    WorktreeSyncOptions, inspect_worktree_pack_status, open_worktree_pack_fast, sync_worktree_pack,
+};
 use seark_io::{VerifiedPackBundle, verify_single_srk};
 
 const DEFAULT_MODEL_ID: &str = "seark-m1-featurehash-v1";
@@ -161,6 +165,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "registry" => cmd_registry(&args[1..]),
         "sync" => cmd_sync(&args[1..]),
+        "workspace" => cmd_workspace(&args[1..]),
         "memory" => cmd_memory(&args[1..]),
         "fetch" => cmd_fetch(&args[1..]),
         "mcp" => cmd_mcp(&args[1..]),
@@ -179,9 +184,10 @@ seark {VERSION} — Clean-room local-first sparse-dense hybrid search & MCP grou
 USAGE:
     seark registry [list] [--registry <url_or_dir>] [--store <store_dir>] [--pubkey <RWQ...|64hex>] [--allow-unsigned] [--json]
     seark sync [<pack_id>...] [--pack <id>...] [--registry <url_or_dir>] [--store <store_dir>] [--pubkey <RWQ...|64hex>] [--require-signature] [--allow-unsigned] [--auto-compact] [--json]
-    seark search <query> [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--memory <file.smem> | --no-memory] [--top-k 5] [--max-per-url 2] [--scope <tag>] [--prefer-scope <tag>] [--workspace-hints [--workspace-dir <dir>]] [--budget-tokens <N>] [--passthrough] [--min-score <0.0..1.0>] [--compact-context] [--json]
+    seark workspace <sync|status> [--workspace-dir <dir>] [--store <store_dir>] [--pack-id <id>] [--scope-tag <tag>] [--force-rebuild] [--force-compact] [--force-hash] [--json]
+    seark search <query> [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--memory <file.smem> | --no-memory] [--workspace-code] [--top-k 5] [--max-per-url 2] [--scope <tag>] [--prefer-scope <tag>] [--workspace-hints [--workspace-dir <dir>]] [--budget-tokens <N>] [--passthrough] [--min-score <0.0..1.0>] [--compact-context] [--json]
     seark memory <save|list|delete|gc|promote> [options]
-    seark mcp [--stdio | --http 127.0.0.1:29484] [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--memory <file.smem> | --no-memory] [--workspace-hints [--workspace-dir <dir>]] [--offline]
+    seark mcp [--stdio | --http 127.0.0.1:29484] [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--memory <file.smem> | --no-memory] [--workspace-code] [--workspace-hints [--workspace-dir <dir>]] [--offline]
     seark fetch <url> [--anchor <id>] [--max-chars 4000] [--ignore-robots] [--json]
     seark pack build (--input <dir> | --rustdoc-html <dir>) --out <file.srk> [--mode embed_url_only|full_text] [--quant rabitq|binary1b] [--fine-sq4] [--gen-id 0] [--pack-id <name>] [--scope-tag <tag>] [--url-prefix <url>] [--max-files <N>] [--max-chunks <N>] [--dense-dim 512] [--tombstones-out <tombstones.bin>]
     seark pack tombstones --pack-id <name> --seq <u64> --spec <gen:num_docs:id1,id2;...> --out <tombstones.bin>
@@ -686,6 +692,7 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     let mut hard_scope: Option<String> = None;
     let mut preferred_scope: Option<String> = None;
     let mut use_workspace_hints = false;
+    let mut use_workspace_code = false;
     let mut workspace_dir = PathBuf::from(".");
     let mut budget_tokens: Option<usize> = None;
     let mut passthrough = false;
@@ -724,6 +731,7 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                 preferred_scope = Some(next_val(args, &mut i, "--prefer-scope")?.to_owned())
             }
             "--workspace-hints" => use_workspace_hints = true,
+            "--workspace-code" => use_workspace_code = true,
             "--workspace-dir" => {
                 workspace_dir = PathBuf::from(next_val(args, &mut i, "--workspace-dir")?)
             }
@@ -820,6 +828,22 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
         for m in store_mounted {
             bundles.push(m.bundle);
         }
+    }
+    if use_workspace_code {
+        let _ = sync_worktree_pack(
+            &workspace_dir,
+            &effective_store,
+            &WorktreeSyncOptions::default(),
+        )
+        .map_err(|e| {
+            format!(
+                "failed to sync live worktree code '{}': {e}",
+                workspace_dir.display()
+            )
+        })?;
+        let ws_mounted = open_worktree_pack_fast(&workspace_dir, &effective_store, None)
+            .map_err(|e| format!("failed to mount live worktree pack: {e}"))?;
+        bundles.insert(0, ws_mounted.bundle);
     }
     let resolved_mem_path =
         resolve_default_memory_path(memory_path_opt.as_deref(), Some(workspace_dir.as_path()));
@@ -944,6 +968,8 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
             };
             let tier = if is_l0_memory_hit(h) {
                 "l0_memory"
+            } else if is_workspace_code_url(&h.meta.url) {
+                "workspace_code"
             } else {
                 "l1_pack"
             };
@@ -996,7 +1022,13 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
             } else {
                 format!("{}#{}", h.meta.url, h.meta.anchor)
             };
-            let tier_badge = if is_l0_memory_hit(h) { "[L0-MEM] " } else { "" };
+            let tier_badge = if is_l0_memory_hit(h) {
+                "[L0-MEM] "
+            } else if is_workspace_code_url(&h.meta.url) {
+                "[WS-CODE] "
+            } else {
+                ""
+            };
             println!(
                 "  [{}] {}score={:.4} (q16={} | d={} sp={} id={} fr={}) {} [{}]",
                 idx + 1,
@@ -1663,6 +1695,7 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
     let mut tombstones_path: Option<PathBuf> = None;
     let mut store_dir: Option<PathBuf> = None;
     let mut use_workspace_hints = false;
+    let mut use_workspace_code = false;
     let mut workspace_dir = PathBuf::from(".");
     let mut memory_path_opt: Option<PathBuf> = None;
     let mut no_memory = false;
@@ -1698,6 +1731,7 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
             }
             "--store" => store_dir = Some(PathBuf::from(next_val(args, &mut i, "--store")?)),
             "--workspace-hints" => use_workspace_hints = true,
+            "--workspace-code" => use_workspace_code = true,
             "--workspace-dir" => {
                 workspace_dir = PathBuf::from(next_val(args, &mut i, "--workspace-dir")?)
             }
@@ -1725,6 +1759,19 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
     };
 
     let effective_store = store_dir.clone().unwrap_or_else(default_store_dir);
+    if use_workspace_code {
+        let _ = sync_worktree_pack(
+            &workspace_dir,
+            &effective_store,
+            &WorktreeSyncOptions::default(),
+        )
+        .map_err(|e| {
+            format!(
+                "failed to sync workspace code '{}': {e}",
+                workspace_dir.display()
+            )
+        })?;
+    }
     let mut raw_entries: Vec<(String, Option<String>, VerifiedPackBundle)> = Vec::new();
     for (idx, bp) in base_paths.iter().enumerate() {
         let deltas_slice: &[PathBuf] = if idx == 0 { &delta_paths } else { &[] };
@@ -1797,6 +1844,8 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
         memory_path,
         store_dir: Some(effective_store),
         initial_memory,
+        workspace_code_dir: use_workspace_code.then(|| workspace_dir.clone()),
+        workspace_auto_sync: use_workspace_code,
         ..McpServerConfig::default()
     };
     let kernels = simd_search_kernels();
@@ -1827,6 +1876,192 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
             serve_http(bind, &mut engine, None).map_err(|e| e.to_string())
         }
     }
+}
+
+fn cmd_workspace(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("sync");
+    match sub {
+        "sync" => cmd_workspace_sync(&args[1..]),
+        "status" => cmd_workspace_status(&args[1..]),
+        arg if arg.starts_with('-') => cmd_workspace_sync(args),
+        _ => Err("usage: seark workspace <sync|status> [options]".to_owned()),
+    }
+}
+
+fn cmd_workspace_sync(args: &[String]) -> Result<(), String> {
+    let mut workspace_dir = PathBuf::from(".");
+    let mut store_dir: Option<PathBuf> = None;
+    let mut pack_id_override: Option<String> = None;
+    let mut scope_tag_override: Option<String> = None;
+    let mut dense_dim: u16 = WORKTREE_DEFAULT_DENSE_DIM;
+    let mut force_rebuild = false;
+    let mut force_compact = false;
+    let mut force_hash_check = false;
+    let mut auto_compact = true;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workspace-dir" | "--dir" => {
+                workspace_dir = PathBuf::from(next_val(args, &mut i, "--workspace-dir")?)
+            }
+            "--store" => store_dir = Some(PathBuf::from(next_val(args, &mut i, "--store")?)),
+            "--pack-id" => pack_id_override = Some(next_val(args, &mut i, "--pack-id")?.to_owned()),
+            "--scope-tag" | "--scope" => {
+                scope_tag_override = Some(next_val(args, &mut i, "--scope-tag")?.to_owned())
+            }
+            "--dense-dim" => {
+                dense_dim = next_val(args, &mut i, "--dense-dim")?
+                    .parse::<u16>()
+                    .map_err(|_| "invalid --dense-dim integer".to_owned())?;
+            }
+            "--force-rebuild" | "--rebuild" => force_rebuild = true,
+            "--force-compact" | "--compact" => force_compact = true,
+            "--force-hash" => force_hash_check = true,
+            "--no-auto-compact" => auto_compact = false,
+            "--json" => json_output = true,
+            other => return Err(format!("unknown option '{other}' for 'workspace sync'")),
+        }
+        i += 1;
+    }
+
+    if !(64..=4096).contains(&dense_dim) || !dense_dim.is_multiple_of(64) {
+        return Err("--dense-dim must be a multiple of 64 in 64..=4096".to_owned());
+    }
+
+    let eff_store = store_dir.unwrap_or_else(default_store_dir);
+    let rep = sync_worktree_pack(
+        &workspace_dir,
+        &eff_store,
+        &WorktreeSyncOptions {
+            pack_id_override,
+            scope_tag_override,
+            dense_dim,
+            force_hash_check,
+            force_rebuild,
+            force_compact,
+            auto_compact,
+            ..WorktreeSyncOptions::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let elapsed_ms = (rep.elapsed_micros as f64) / 1000.0;
+    if json_output {
+        println!(
+            "{{\"pack_id\":\"{}\",\"scope_tag\":\"{}\",\"workspace_dir\":\"{}\",\"active_rev\":\"{}\",\"sync_seq\":{},\"generation_id\":{},\"delta_count\":{},\"indexed_files\":{},\"fast_unchanged_files\":{},\"hash_unchanged_files\":{},\"updated_or_added_files\":{},\"deleted_files\":{},\"live_docs\":{},\"deleted_docs\":{},\"compacted\":{},\"was_noop\":{},\"elapsed_us\":{},\"elapsed_ms\":{elapsed_ms:.3}}}",
+            escape_json(&rep.pack_id),
+            escape_json(&rep.scope_tag),
+            escape_json(&rep.workspace_dir.to_string_lossy()),
+            escape_json(&rep.active_rev),
+            rep.sync_seq,
+            rep.generation_id,
+            rep.delta_count,
+            rep.indexed_files,
+            rep.fast_unchanged_files,
+            rep.hash_unchanged_files,
+            rep.updated_or_added_files,
+            rep.deleted_files,
+            rep.live_docs,
+            rep.deleted_docs,
+            rep.compacted,
+            rep.was_noop,
+            rep.elapsed_micros,
+        );
+    } else {
+        println!(
+            "WORKSPACE SYNC OK pack={} rev={} gen={} deltas={} files={} (unchanged={} changed={} deleted={}) live_docs={} deleted_docs={} compacted={} noop={} elapsed={elapsed_ms:.3} ms",
+            rep.pack_id,
+            rep.active_rev,
+            rep.generation_id,
+            rep.delta_count,
+            rep.indexed_files,
+            rep.fast_unchanged_files + rep.hash_unchanged_files,
+            rep.updated_or_added_files,
+            rep.deleted_files,
+            rep.live_docs,
+            rep.deleted_docs,
+            rep.compacted,
+            rep.was_noop,
+        );
+    }
+    Ok(())
+}
+
+fn cmd_workspace_status(args: &[String]) -> Result<(), String> {
+    let mut workspace_dir = PathBuf::from(".");
+    let mut store_dir: Option<PathBuf> = None;
+    let mut pack_id_override: Option<String> = None;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workspace-dir" | "--dir" => {
+                workspace_dir = PathBuf::from(next_val(args, &mut i, "--workspace-dir")?)
+            }
+            "--store" => store_dir = Some(PathBuf::from(next_val(args, &mut i, "--store")?)),
+            "--pack-id" => pack_id_override = Some(next_val(args, &mut i, "--pack-id")?.to_owned()),
+            "--json" => json_output = true,
+            other => return Err(format!("unknown option '{other}' for 'workspace status'")),
+        }
+        i += 1;
+    }
+
+    let eff_store = store_dir.unwrap_or_else(default_store_dir);
+    let status_opt =
+        inspect_worktree_pack_status(&workspace_dir, &eff_store, pack_id_override.as_deref())
+            .map_err(|e| e.to_string())?;
+
+    match status_opt {
+        Some(st) => {
+            if json_output {
+                println!(
+                    "{{\"indexed\":true,\"pack_id\":\"{}\",\"workspace_dir\":\"{}\",\"active_rev\":\"{}\",\"sync_seq\":{},\"tracked_files\":{},\"base_docs\":{},\"delta_count\":{},\"delta_docs\":{},\"deleted_docs\":{},\"live_docs\":{},\"compaction_needed\":{}}}",
+                    escape_json(&st.pack_id),
+                    escape_json(&st.workspace_dir.to_string_lossy()),
+                    escape_json(&st.active_rev),
+                    st.sync_seq,
+                    st.tracked_files,
+                    st.base_docs,
+                    st.delta_count,
+                    st.delta_docs,
+                    st.deleted_docs,
+                    st.live_docs,
+                    st.compaction_needed,
+                );
+            } else {
+                println!(
+                    "WORKSPACE STATUS pack={} rev={} seq={} files={} base_docs={} deltas={} ({} docs) deleted={} live_docs={} compaction_needed={}",
+                    st.pack_id,
+                    st.active_rev,
+                    st.sync_seq,
+                    st.tracked_files,
+                    st.base_docs,
+                    st.delta_count,
+                    st.delta_docs,
+                    st.deleted_docs,
+                    st.live_docs,
+                    st.compaction_needed,
+                );
+            }
+        }
+        None => {
+            if json_output {
+                println!(
+                    "{{\"indexed\":false,\"workspace_dir\":\"{}\"}}",
+                    escape_json(&workspace_dir.to_string_lossy())
+                );
+            } else {
+                println!(
+                    "WORKSPACE STATUS not_indexed (dir={}; run 'seark workspace sync')",
+                    workspace_dir.display()
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cmd_memory(args: &[String]) -> Result<(), String> {
@@ -2533,6 +2768,54 @@ mod tests {
         .expect("compact bundle");
         assert!(compacted_out.is_file());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_workspace_sync_status_and_search_workspace_code() {
+        let dir = temp_dir("ws_cli");
+        let ws = dir.join("proj");
+        let store = dir.join("store");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("src/lib.rs"),
+            "pub fn verify_katakana_worktree_cli(x: u32) -> u32 { x + 1 }\n",
+        )
+        .unwrap();
+
+        cmd_workspace(&[
+            "sync".into(),
+            "--workspace-dir".into(),
+            ws.to_string_lossy().into(),
+            "--store".into(),
+            store.to_string_lossy().into(),
+            "--json".into(),
+        ])
+        .expect("workspace sync");
+
+        cmd_workspace(&[
+            "status".into(),
+            "--workspace-dir".into(),
+            ws.to_string_lossy().into(),
+            "--store".into(),
+            store.to_string_lossy().into(),
+            "--json".into(),
+        ])
+        .expect("workspace status");
+
+        cmd_search(&[
+            "ベリファイカタカナワークツリー".into(),
+            "--workspace-code".into(),
+            "--workspace-dir".into(),
+            ws.to_string_lossy().into(),
+            "--store".into(),
+            store.to_string_lossy().into(),
+            "--no-memory".into(),
+            "--json".into(),
+        ])
+        .expect("search --workspace-code");
+
+        seark_io::registry::clear_readonly_tree(&dir);
         let _ = fs::remove_dir_all(&dir);
     }
 }

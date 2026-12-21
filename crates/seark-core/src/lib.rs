@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `seark-core` — Domain-neutral verified core (`#![forbid(unsafe_code)]`) for `seark`.
 //!
-//! Enforces proof obligations P1–P7 via Newtype Proof Witnesses, bounds-checked
+//! Enforces proof obligations P1–P9 via Newtype Proof Witnesses, bounds-checked
 //! slices, Q0.16 fixed-point arithmetic, and Kani bounded model-checking harnesses.
 
 #![forbid(unsafe_code)]
@@ -25,3 +25,4 @@ pub mod section_codec;
 pub mod srk_format;
 pub mod srk_writer;
 pub mod tombstone;
+pub mod worktree_lsm;
