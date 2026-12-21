@@ -141,11 +141,21 @@ pub fn expand_symbol_phonetic_terms(symbol_path: &str) -> Vec<(String, bool)> {
             }
         }
         if seg.contains('_') {
-            for sub in seg.split('_').filter(|s| s.len() >= 2) {
+            let subs: Vec<&str> = seg.split('_').filter(|s| s.len() >= 2).collect();
+            for &sub in &subs {
                 for skel in ascii_consonant_skeletons(sub) {
                     let key = phonetic_term_key(&skel);
                     if !out.iter().any(|(k, _)| k == &key) {
-                        out.push((key, false));
+                        out.push((key, is_leaf));
+                    }
+                }
+            }
+            for win in subs.windows(2) {
+                let joined = format!("{}{}", win[0], win[1]);
+                for skel in ascii_consonant_skeletons(&joined) {
+                    let key = phonetic_term_key(&skel);
+                    if !out.iter().any(|(k, _)| k == &key) {
+                        out.push((key, is_leaf));
                     }
                 }
             }

@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use seark_core::budget::{
@@ -13,15 +14,28 @@ use seark_core::budget::{
     pack_search_hits, truncate_to_token_budget,
 };
 use seark_core::hash::xxh3_64;
-use seark_core::l1_engine::{PackMount, SearchKernels, SearchParams, search_packs_with_kernels};
+use seark_core::l0_memory::{
+    DEFAULT_PROMOTE_MIN_HITS, L0_MEMORY_GEN_ID, L0MemoryStore, MemoryEntryInput,
+    MemoryPromoteOptions, is_l0_memory_hit, merge_l0_and_l1_responses,
+};
+use seark_core::l1_engine::{
+    PackMount, SearchKernels, SearchParams, SearchResponse, SearchTimings,
+    search_packs_with_kernels,
+};
 use seark_core::mcp_session::{
     DEFAULT_SESSION_ALLOWLIST_CAPACITY, SessionAllowlist, SessionApprovedUrl, canonicalize_http_url,
 };
-use seark_core::section_codec::{MetaSectionView, decode_body_chunk};
+use seark_core::section_codec::{
+    DecodedDocMeta, MetaSectionView, canonicalize_url_key_hash, decode_body_chunk,
+};
 use seark_core::srk_format::SectionKind;
 use seark_core::tombstone::DocRef;
 use seark_io::BundleVerifyReport;
 use seark_io::fetcher::{FetchOptions, GroundingFetcher};
+use seark_io::memory_store::{
+    DiskPromoteConfig, current_epoch_secs, promote_l0_to_standalone_srk, promote_l0_to_store_pack,
+    save_memory_store_atomic,
+};
 use seark_io::workspace_hints::WorkspaceHints;
 
 use crate::json_rpc::{
@@ -115,7 +129,12 @@ pub struct McpServerConfig {
     pub default_top_k: usize,
     pub default_max_per_url: usize,
     pub now_epoch_days: u16,
+    pub now_epoch_secs_override: Option<u64>,
     pub workspace_hints: Option<WorkspaceHints>,
+    pub memory_enabled: bool,
+    pub memory_path: Option<PathBuf>,
+    pub store_dir: Option<PathBuf>,
+    pub initial_memory: Option<L0MemoryStore>,
 }
 
 impl Default for McpServerConfig {
@@ -125,7 +144,12 @@ impl Default for McpServerConfig {
             default_top_k: 5,
             default_max_per_url: 2,
             now_epoch_days: 20_500,
+            now_epoch_secs_override: None,
             workspace_hints: None,
+            memory_enabled: true,
+            memory_path: None,
+            store_dir: None,
+            initial_memory: None,
         }
     }
 }
@@ -135,11 +159,12 @@ struct McpSessionState {
     seen_docs: SessionSeenDocs,
 }
 
-/// Stateful MCP request processor maintaining bounded per-session P6 URL allowlists
-/// and P7 seen-chunk delta deduplication state.
+/// Stateful MCP request processor maintaining bounded per-session P6 URL allowlists,
+/// P7 seen-chunk delta deduplication state, and verified L0 working memory (`.smem`).
 pub struct McpEngine<'a, F: McpPageFetcher> {
     packs: &'a [MountedPackDescriptor<'a>],
     mount_slice: Vec<PackMount<'a>>,
+    l0_memory: L0MemoryStore,
     kernels: SearchKernels<'a>,
     config: McpServerConfig,
     fetcher: F,
@@ -153,19 +178,40 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
     pub fn new(
         packs: &'a [MountedPackDescriptor<'a>],
         kernels: SearchKernels<'a>,
-        config: McpServerConfig,
+        mut config: McpServerConfig,
         fetcher: F,
     ) -> Self {
         let mount_slice = packs.iter().map(|d| d.mount.clone()).collect();
+        let l0_memory = config
+            .initial_memory
+            .take()
+            .unwrap_or_else(|| L0MemoryStore::new("mcp-default"));
         Self {
             packs,
             mount_slice,
+            l0_memory,
             kernels,
             config,
             fetcher,
             sessions: BTreeMap::new(),
             session_order: VecDeque::new(),
             next_session_nonce: 1,
+        }
+    }
+
+    fn effective_now_secs(&self) -> u64 {
+        self.config
+            .now_epoch_secs_override
+            .unwrap_or_else(current_epoch_secs)
+    }
+
+    fn persist_memory_if_configured(&self) -> Result<bool, String> {
+        if let Some(ref path) = self.config.memory_path {
+            save_memory_store_atomic(path, &self.l0_memory)
+                .map_err(|e| format!("failed to persist L0 .smem '{}': {e}", path.display()))?;
+            Ok(true)
+        } else {
+            Ok(false)
         }
     }
 
@@ -414,8 +460,152 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             ),
             tool_schema(
                 "seark_pack_status",
-                "Returns mounted .srk pack inventory, active revisions, live/deleted document counts, 15% compaction flags, session allowlist size, and workspace hints.",
+                "Returns mounted .srk pack inventory, L0 working-memory stats, active revisions, live/deleted document counts, 15% compaction flags, session allowlist size, and workspace hints.",
                 JsonValue::Object(BTreeMap::new()),
+                &[],
+            ),
+            tool_schema(
+                "seark_memory_save",
+                "Autonomously saves or reinforces (upserts) an engineering finding, root cause, API invariant, or codebase note in verified L0 working memory (.smem, P8 TTL-governed). Immediately searchable via seark_search across English and Japanese Katakana.",
+                JsonValue::obj([
+                    (
+                        "title",
+                        prop_schema("string", "Concise summary title or symbol path"),
+                    ),
+                    (
+                        "body",
+                        prop_schema(
+                            "string",
+                            "Detailed verified finding, code invariant, or usage note",
+                        ),
+                    ),
+                    (
+                        "key",
+                        prop_schema(
+                            "string",
+                            "Optional canonical URL (https://...) or code symbol (crate::mod::fn) for deterministic upsert",
+                        ),
+                    ),
+                    (
+                        "anchor",
+                        prop_schema("string", "Optional URL fragment / anchor without '#'"),
+                    ),
+                    (
+                        "scope",
+                        prop_schema(
+                            "string",
+                            "Optional scope_tag facet (e.g. 'seark', 'rust-std')",
+                        ),
+                    ),
+                    (
+                        "doc_type",
+                        prop_schema(
+                            "string",
+                            "Optional entry classification (default 'finding')",
+                        ),
+                    ),
+                    (
+                        "ttl_secs",
+                        prop_schema(
+                            "integer",
+                            "Optional TTL in seconds for unpinned entries (default 1209600 = 14d)",
+                        ),
+                    ),
+                    (
+                        "pinned",
+                        prop_schema(
+                            "boolean",
+                            "If true, exempts entry from TTL expiry and marks it immediately eligible for .srk promotion",
+                        ),
+                    ),
+                ]),
+                &["title", "body"],
+            ),
+            tool_schema(
+                "seark_memory_delete",
+                "Deletes an obsolete or refuted L0 working-memory entry by key/URL or mem_key_hash, optionally running physical GC compaction.",
+                JsonValue::obj([
+                    (
+                        "key",
+                        prop_schema("string", "Optional key, symbol, or URL to delete"),
+                    ),
+                    (
+                        "anchor",
+                        prop_schema("string", "Optional anchor associated with key"),
+                    ),
+                    (
+                        "mem_key_hash",
+                        prop_schema("string", "Optional 16-char hex mem_key_hash"),
+                    ),
+                    (
+                        "gc",
+                        prop_schema(
+                            "boolean",
+                            "If true, physically purges deleted and expired non-pinned slots",
+                        ),
+                    ),
+                ]),
+                &[],
+            ),
+            tool_schema(
+                "seark_memory_status",
+                "Inspects L0 working-memory (.smem) statistics, TTL decay health, reinforcement counts, and top active findings.",
+                JsonValue::obj([
+                    (
+                        "include_entries",
+                        prop_schema("boolean", "Include active entry summaries (default true)"),
+                    ),
+                    (
+                        "limit",
+                        prop_schema("integer", "Maximum entries to list (1..=100, default 20)"),
+                    ),
+                ]),
+                &[],
+            ),
+            tool_schema(
+                "seark_memory_promote",
+                "Promotes high-value L0 working-memory entries (pinned or hit_count >= min_hits) into a verified .srk v1 pack or appends a delta-NNNN.srk + tombstones.bin revision to an active store pack.",
+                JsonValue::obj([
+                    (
+                        "to_pack",
+                        prop_schema(
+                            "string",
+                            "Target pack_id in local store (creates base.srk or appends delta-NNNN.srk + upsert tombstones)",
+                        ),
+                    ),
+                    (
+                        "out_srk",
+                        prop_schema("string", "Alternative standalone output .srk file path"),
+                    ),
+                    (
+                        "min_hits",
+                        prop_schema(
+                            "integer",
+                            "Minimum reinforcement hit_count for unpinned entries (default 2)",
+                        ),
+                    ),
+                    (
+                        "include_unpinned",
+                        prop_schema(
+                            "boolean",
+                            "Promote unpinned entries meeting min_hits (default true)",
+                        ),
+                    ),
+                    (
+                        "prune_promoted",
+                        prop_schema(
+                            "boolean",
+                            "Remove promoted entries from L0 working memory after .srk verification (default false)",
+                        ),
+                    ),
+                    (
+                        "auto_compact",
+                        prop_schema(
+                            "boolean",
+                            "Automatically compact target store pack if 15% threshold triggers (default false)",
+                        ),
+                    ),
+                ]),
                 &[],
             ),
         ];
@@ -446,6 +636,10 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             "seark_read_chunk" | "read_chunk" => self.tool_read_chunk(&args),
             "seark_read_page" | "read_page" => self.tool_read_page(session_key, &args),
             "seark_pack_status" | "pack_status" => Ok(self.tool_pack_status(session_key)),
+            "seark_memory_save" | "memory_save" => self.tool_memory_save(session_key, &args),
+            "seark_memory_delete" | "memory_delete" => self.tool_memory_delete(&args),
+            "seark_memory_status" | "memory_status" => Ok(self.tool_memory_status(&args)),
+            "seark_memory_promote" | "memory_promote" => self.tool_memory_promote(&args),
             _ => {
                 return jsonrpc_err(
                     id,
@@ -474,8 +668,13 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             .ok_or_else(|| "missing non-empty 'query' string".to_owned())?
             .to_owned();
 
-        if self.mount_slice.is_empty() {
-            return Err("no .srk packs are currently mounted".to_owned());
+        let now_secs = self.effective_now_secs();
+        let has_live_l0 =
+            self.config.memory_enabled && self.l0_memory.stats(now_secs).live_entries > 0;
+        if self.mount_slice.is_empty() && !has_live_l0 {
+            return Err(
+                "no .srk packs or live L0 working-memory entries are currently mounted".to_owned(),
+            );
         }
 
         let top_k = args
@@ -522,6 +721,11 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
 
+        let include_memory = args
+            .get("include_memory")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(self.config.memory_enabled);
+
         let search_params = SearchParams {
             query: query.clone(),
             top_k,
@@ -531,8 +735,28 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             preferred_scope_tag,
         };
 
-        let resp = search_packs_with_kernels(&self.mount_slice, &search_params, self.kernels)
-            .map_err(|e| format!("L1 search failed: {e}"))?;
+        let l1_resp = if self.mount_slice.is_empty() {
+            SearchResponse {
+                hits: Vec::new(),
+                live_candidate_count: 0,
+                has_identifiers: false,
+                should_fallback_to_l2: true,
+                timings: SearchTimings::default(),
+            }
+        } else {
+            search_packs_with_kernels(&self.mount_slice, &search_params, self.kernels)
+                .map_err(|e| format!("L1 search failed: {e}"))?
+        };
+
+        let resp = if include_memory && self.config.memory_enabled {
+            let l0_resp = self
+                .l0_memory
+                .search(&search_params, now_secs)
+                .map_err(|e| format!("L0 memory search failed: {e}"))?;
+            merge_l0_and_l1_responses(l0_resp, l1_resp, top_k, max_per_url)
+        } else {
+            l1_resp
+        };
 
         let pack_cfg = BudgetPackConfig {
             budget_tokens,
@@ -605,9 +829,24 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                 "local_doc_id".to_owned(),
                 JsonValue::Uint(u64::from(dref.local_doc_id)),
             );
+            let from_l0 = is_l0_memory_hit(h);
+            if from_l0 && !ph.already_seen_in_session {
+                let _ = self.l0_memory.reinforce_slot(dref.local_doc_id, now_secs);
+            }
+            hit_map.insert(
+                "source_tier".to_owned(),
+                JsonValue::Str(if from_l0 { "l0_memory" } else { "l1_pack" }.to_owned()),
+            );
             hit_map.insert(
                 "trust_level".to_owned(),
-                JsonValue::Str("verified_local_pack".to_owned()),
+                JsonValue::Str(
+                    if from_l0 {
+                        "verified_l0_memory"
+                    } else {
+                        "verified_local_pack"
+                    }
+                    .to_owned(),
+                ),
             );
             if ph.already_seen_in_session {
                 hit_map.insert("already_seen_in_session".to_owned(), JsonValue::Bool(true));
@@ -685,6 +924,43 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                 .unwrap_or(frag);
             let target_norm =
                 canonicalize_http_url(base_url).unwrap_or_else(|_| base_url.to_ascii_lowercase());
+            let now_secs = self.effective_now_secs();
+
+            if self.config.memory_enabled {
+                for (idx, rec) in self.l0_memory.entries().iter().enumerate() {
+                    if rec.admit(idx as u32, now_secs).is_none() {
+                        continue;
+                    }
+                    let rec_norm = canonicalize_http_url(&rec.url)
+                        .unwrap_or_else(|_| rec.url.to_ascii_lowercase());
+                    if rec_norm == target_norm
+                        && (explicit_anchor.is_empty() || rec.anchor == explicit_anchor)
+                    {
+                        let char_capped = truncate_utf8(&rec.body, max_chars);
+                        let body = Some(apply_optional_token_budget(char_capped, budget_tokens));
+                        let meta = DecodedDocMeta {
+                            url: rec.url.clone(),
+                            anchor: rec.anchor.clone(),
+                            title: rec.title.clone(),
+                            breadcrumb: format!("L0-Memory[hits={}]", rec.hit_count),
+                            doc_type: rec.doc_type.clone(),
+                            scope_tag: rec.scope_tag.clone(),
+                            scope_tag_id: 1,
+                            updated_epoch_days: ((rec.last_reinforced_secs / 86_400)
+                                .min(u64::from(u16::MAX)))
+                                as u16,
+                            doc_key_hash: canonicalize_url_key_hash(&rec.url),
+                        };
+                        return Ok(format_chunk_json(
+                            self.l0_memory.pack_id_hash(),
+                            L0_MEMORY_GEN_ID,
+                            idx as u32,
+                            &meta,
+                            body,
+                        ));
+                    }
+                }
+            }
 
             for desc in self.packs {
                 for g_view in &desc.mount.generations {
@@ -765,6 +1041,37 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
                 .ok_or_else(|| "missing 'local_doc_id'".to_owned())?,
         )
         .map_err(|_| "local_doc_id out of u32 range".to_owned())?;
+
+        if gen_id == L0_MEMORY_GEN_ID && self.config.memory_enabled {
+            let now_secs = self.effective_now_secs();
+            if let Some((_, rec)) = self.l0_memory.get_live(local_doc_id, now_secs) {
+                let char_capped = truncate_utf8(&rec.body, max_chars);
+                let body = Some(apply_optional_token_budget(char_capped, budget_tokens));
+                let meta = DecodedDocMeta {
+                    url: rec.url.clone(),
+                    anchor: rec.anchor.clone(),
+                    title: rec.title.clone(),
+                    breadcrumb: format!("L0-Memory[hits={}]", rec.hit_count),
+                    doc_type: rec.doc_type.clone(),
+                    scope_tag: rec.scope_tag.clone(),
+                    scope_tag_id: 1,
+                    updated_epoch_days: ((rec.last_reinforced_secs / 86_400)
+                        .min(u64::from(u16::MAX))) as u16,
+                    doc_key_hash: canonicalize_url_key_hash(&rec.url),
+                };
+                return Ok(format_chunk_json(
+                    self.l0_memory.pack_id_hash(),
+                    L0_MEMORY_GEN_ID,
+                    local_doc_id,
+                    &meta,
+                    body,
+                ));
+            }
+            return Err(
+                "P8 memory exclusion: requested L0 memory slot is expired, deleted, or missing"
+                    .to_owned(),
+            );
+        }
 
         for desc in self.packs {
             if let Some(wanted) = pack_hash_opt
@@ -1057,6 +1364,8 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
             None => JsonValue::Null,
         };
 
+        let now_secs = self.effective_now_secs();
+        let mem_stats = self.l0_memory.stats(now_secs);
         let sess = self.session_state_mut(session_key);
         let sid = sess.allowlist.session_id();
         let allow_len = sess.allowlist.len() as u64;
@@ -1065,11 +1374,402 @@ impl<'a, F: McpPageFetcher> McpEngine<'a, F> {
         JsonValue::obj([
             ("pack_count", JsonValue::Uint(self.packs.len() as u64)),
             ("packs", JsonValue::Array(pack_items)),
+            (
+                "l0_memory",
+                JsonValue::obj([
+                    ("enabled", JsonValue::Bool(self.config.memory_enabled)),
+                    (
+                        "live_entries",
+                        JsonValue::Uint(mem_stats.live_entries as u64),
+                    ),
+                    (
+                        "pinned_entries",
+                        JsonValue::Uint(mem_stats.pinned_entries as u64),
+                    ),
+                    (
+                        "promotable_entries",
+                        JsonValue::Uint(mem_stats.promotable_entries as u64),
+                    ),
+                    ("logical_clock", JsonValue::Uint(mem_stats.logical_clock)),
+                ]),
+            ),
             ("session_id", JsonValue::Str(format!("{sid:016x}"))),
             ("session_allowlist_count", JsonValue::Uint(allow_len)),
             ("session_seen_docs_count", JsonValue::Uint(seen_len)),
             ("workspace_hints", hints_val),
         ])
+    }
+
+    fn tool_memory_save(
+        &mut self,
+        session_key: &str,
+        args: &JsonValue,
+    ) -> Result<JsonValue, String> {
+        let title = args
+            .get("title")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing non-empty 'title' string".to_owned())?
+            .to_owned();
+        let body = args
+            .get("body")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing non-empty 'body' string".to_owned())?
+            .to_owned();
+        let key = args
+            .get("key")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let anchor = args
+            .get("anchor")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let scope_tag = args
+            .get("scope")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                self.config
+                    .workspace_hints
+                    .as_ref()
+                    .and_then(|h| h.preferred_scope.clone())
+            })
+            .unwrap_or_default();
+        let doc_type = args
+            .get("doc_type")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("finding")
+            .to_owned();
+        let ttl_secs = args
+            .get("ttl_secs")
+            .and_then(JsonValue::as_u64)
+            .map(|v| v.clamp(1, u64::from(u32::MAX)) as u32);
+        let pinned = args
+            .get("pinned")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+
+        let now_secs = self.effective_now_secs();
+        let outcome = self.l0_memory.upsert(
+            MemoryEntryInput {
+                key,
+                anchor,
+                title,
+                body,
+                scope_tag,
+                doc_type,
+                ttl_secs,
+                pinned,
+            },
+            now_secs,
+        );
+        let persisted = self.persist_memory_if_configured()?;
+
+        if outcome.url.starts_with("http://") || outcome.url.starts_with("https://") {
+            let sess = self.session_state_mut(session_key);
+            let _ = sess.allowlist.register_search_result_url(&outcome.url);
+        }
+
+        Ok(JsonValue::obj([
+            ("slot_id", JsonValue::Uint(u64::from(outcome.slot_id))),
+            (
+                "mem_key_hash",
+                JsonValue::Str(format!("{:016x}", outcome.mem_key_hash)),
+            ),
+            ("url", JsonValue::Str(outcome.url)),
+            ("anchor", JsonValue::Str(outcome.anchor)),
+            ("was_updated", JsonValue::Bool(outcome.was_updated)),
+            ("hit_count", JsonValue::Uint(u64::from(outcome.hit_count))),
+            ("pinned", JsonValue::Bool(outcome.pinned)),
+            ("logical_clock", JsonValue::Uint(outcome.logical_clock)),
+            ("persisted", JsonValue::Bool(persisted)),
+        ]))
+    }
+
+    fn tool_memory_delete(&mut self, args: &JsonValue) -> Result<JsonValue, String> {
+        let key_opt = args
+            .get("key")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let anchor = args.get("anchor").and_then(JsonValue::as_str).unwrap_or("");
+        let hash_opt = match args
+            .get("mem_key_hash")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(hex_str) => Some(
+                u64::from_str_radix(hex_str.trim_start_matches("0x"), 16)
+                    .map_err(|_| "invalid 16-hex 'mem_key_hash'".to_owned())?,
+            ),
+            None => None,
+        };
+        let run_gc = args.get("gc").and_then(JsonValue::as_bool).unwrap_or(false);
+
+        if key_opt.is_none() && hash_opt.is_none() && !run_gc {
+            return Err("provide 'key', 'mem_key_hash', or 'gc': true".to_owned());
+        }
+
+        let mut deleted = false;
+        if let Some(h) = hash_opt {
+            deleted |= self.l0_memory.delete_by_hash(h);
+        }
+        if let Some(k) = key_opt {
+            deleted |= self.l0_memory.delete_by_key(k, anchor);
+        }
+
+        let now_secs = self.effective_now_secs();
+        let purged_slots = if run_gc {
+            self.l0_memory.gc_compact(now_secs)
+        } else {
+            0
+        };
+        let persisted = if deleted || purged_slots > 0 {
+            self.persist_memory_if_configured()?
+        } else {
+            false
+        };
+        let stats = self.l0_memory.stats(now_secs);
+
+        Ok(JsonValue::obj([
+            ("deleted", JsonValue::Bool(deleted)),
+            ("purged_slots", JsonValue::Uint(purged_slots as u64)),
+            ("live_entries", JsonValue::Uint(stats.live_entries as u64)),
+            ("logical_clock", JsonValue::Uint(stats.logical_clock)),
+            ("persisted", JsonValue::Bool(persisted)),
+        ]))
+    }
+
+    fn tool_memory_status(&self, args: &JsonValue) -> JsonValue {
+        let include_entries = args
+            .get("include_entries")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+        let limit = args
+            .get("limit")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(20)
+            .clamp(1, 100);
+        let now_secs = self.effective_now_secs();
+        let st = self.l0_memory.stats(now_secs);
+
+        let mut live_items: Vec<(u32, u32, &seark_core::l0_memory::MemoryRecord)> = Vec::new();
+        if include_entries {
+            for (idx, rec) in self.l0_memory.entries().iter().enumerate() {
+                if let Some(w) = rec.admit(idx as u32, now_secs) {
+                    live_items.push((idx as u32, w.decay_q16().raw(), rec));
+                }
+            }
+            live_items.sort_by(|a, b| {
+                b.2.pinned
+                    .cmp(&a.2.pinned)
+                    .then_with(|| b.2.hit_count.cmp(&a.2.hit_count))
+                    .then_with(|| b.2.last_reinforced_secs.cmp(&a.2.last_reinforced_secs))
+            });
+            live_items.truncate(limit);
+        }
+
+        let entries_json: Vec<JsonValue> = live_items
+            .into_iter()
+            .map(|(slot_id, decay_q16, rec)| {
+                JsonValue::obj([
+                    ("slot_id", JsonValue::Uint(u64::from(slot_id))),
+                    (
+                        "mem_key_hash",
+                        JsonValue::Str(format!("{:016x}", rec.mem_key_hash)),
+                    ),
+                    ("title", JsonValue::Str(rec.title.clone())),
+                    ("url", JsonValue::Str(rec.url.clone())),
+                    ("anchor", JsonValue::Str(rec.anchor.clone())),
+                    ("scope_tag", JsonValue::Str(rec.scope_tag.clone())),
+                    ("doc_type", JsonValue::Str(rec.doc_type.clone())),
+                    ("pinned", JsonValue::Bool(rec.pinned)),
+                    ("hit_count", JsonValue::Uint(u64::from(rec.hit_count))),
+                    ("decay_q16", JsonValue::Uint(u64::from(decay_q16))),
+                    ("ttl_secs", JsonValue::Uint(u64::from(rec.ttl_secs))),
+                ])
+            })
+            .collect();
+
+        JsonValue::obj([
+            (
+                "workspace_id_hash",
+                JsonValue::Str(format!("{:016x}", st.workspace_id_hash)),
+            ),
+            (
+                "pack_id_hash",
+                JsonValue::Str(format!("{:016x}", st.pack_id_hash)),
+            ),
+            ("logical_clock", JsonValue::Uint(st.logical_clock)),
+            ("total_slots", JsonValue::Uint(st.total_slots as u64)),
+            ("live_entries", JsonValue::Uint(st.live_entries as u64)),
+            ("pinned_entries", JsonValue::Uint(st.pinned_entries as u64)),
+            (
+                "expired_entries",
+                JsonValue::Uint(st.expired_entries as u64),
+            ),
+            (
+                "deleted_entries",
+                JsonValue::Uint(st.deleted_entries as u64),
+            ),
+            (
+                "promotable_entries",
+                JsonValue::Uint(st.promotable_entries as u64),
+            ),
+            ("entries", JsonValue::Array(entries_json)),
+        ])
+    }
+
+    fn tool_memory_promote(&mut self, args: &JsonValue) -> Result<JsonValue, String> {
+        let min_hits = args
+            .get("min_hits")
+            .and_then(JsonValue::as_u64)
+            .map_or(DEFAULT_PROMOTE_MIN_HITS, |v| {
+                v.clamp(1, u64::from(u16::MAX)) as u32 as u16
+            });
+        let include_unpinned = args
+            .get("include_unpinned")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+        let prune_promoted = args
+            .get("prune_promoted")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let auto_compact = args
+            .get("auto_compact")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+
+        let disk_cfg = DiskPromoteConfig {
+            min_hits,
+            include_unpinned,
+            prune_promoted,
+            auto_compact,
+        };
+        let now_secs = self.effective_now_secs();
+
+        if let Some(out_srk_str) = args
+            .get("out_srk")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let pack_id = args
+                .get("to_pack")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("seark-memory");
+            let rep = promote_l0_to_standalone_srk(
+                &mut self.l0_memory,
+                &PathBuf::from(out_srk_str),
+                pack_id,
+                &disk_cfg,
+                now_secs,
+            )
+            .map_err(|e| e.to_string())?;
+            if rep.pruned_from_l0 > 0 {
+                let _ = self.persist_memory_if_configured()?;
+            }
+            return Ok(JsonValue::obj([
+                ("mode", JsonValue::Str("standalone_srk".to_owned())),
+                ("pack_id", JsonValue::Str(rep.pack_id)),
+                (
+                    "output_path",
+                    JsonValue::Str(rep.output_path.to_string_lossy().into_owned()),
+                ),
+                (
+                    "generation_id",
+                    JsonValue::Uint(u64::from(rep.generation_id)),
+                ),
+                (
+                    "promoted_docs",
+                    JsonValue::Uint(u64::from(rep.promoted_docs)),
+                ),
+                ("total_live_docs", JsonValue::Uint(rep.total_live_docs)),
+                ("pruned_from_l0", JsonValue::Uint(rep.pruned_from_l0 as u64)),
+            ]));
+        }
+
+        if let Some(to_pack) = args
+            .get("to_pack")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(ref store_dir) = self.config.store_dir
+        {
+            let rep = promote_l0_to_store_pack(
+                &mut self.l0_memory,
+                store_dir,
+                to_pack,
+                &disk_cfg,
+                now_secs,
+            )
+            .map_err(|e| e.to_string())?;
+            if rep.pruned_from_l0 > 0 {
+                let _ = self.persist_memory_if_configured()?;
+            }
+            return Ok(JsonValue::obj([
+                ("mode", JsonValue::Str("store_pack".to_owned())),
+                ("pack_id", JsonValue::Str(rep.pack_id)),
+                (
+                    "active_rev",
+                    rep.active_rev.map_or(JsonValue::Null, JsonValue::Str),
+                ),
+                (
+                    "generation_id",
+                    JsonValue::Uint(u64::from(rep.generation_id)),
+                ),
+                (
+                    "promoted_docs",
+                    JsonValue::Uint(u64::from(rep.promoted_docs)),
+                ),
+                ("total_live_docs", JsonValue::Uint(rep.total_live_docs)),
+                ("pruned_from_l0", JsonValue::Uint(rep.pruned_from_l0 as u64)),
+                ("compacted", JsonValue::Bool(rep.compacted)),
+            ]));
+        }
+
+        let pack_label = args
+            .get("to_pack")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("seark-memory");
+        let art = self
+            .l0_memory
+            .build_promoted_srk(
+                &MemoryPromoteOptions {
+                    pack_id_hash: xxh3_64(pack_label.as_bytes()),
+                    min_hits,
+                    include_unpinned,
+                    default_scope_tag: pack_label.to_owned(),
+                    ..MemoryPromoteOptions::default()
+                },
+                now_secs,
+            )
+            .map_err(|e| e.to_string())?;
+        let mut pruned = 0usize;
+        if prune_promoted {
+            for kh in &art.promoted_keys {
+                if self.l0_memory.delete_by_hash(*kh) {
+                    pruned += 1;
+                }
+            }
+        }
+        Ok(JsonValue::obj([
+            ("mode", JsonValue::Str("in_memory_srk".to_owned())),
+            ("pack_id", JsonValue::Str(pack_label.to_owned())),
+            (
+                "generation_id",
+                JsonValue::Uint(u64::from(art.generation_id)),
+            ),
+            ("promoted_docs", JsonValue::Uint(u64::from(art.num_docs))),
+            ("srk_byte_len", JsonValue::Uint(art.srk_bytes.len() as u64)),
+            ("pruned_from_l0", JsonValue::Uint(pruned as u64)),
+        ]))
     }
 }
 
@@ -1884,6 +2584,90 @@ mod tests {
                 .and_then(JsonValue::as_array)
                 .map(<[JsonValue]>::len),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn mcp_l0_working_memory_save_katakana_search_promote_and_delete() {
+        let mut engine = McpEngine::new(
+            &[],
+            SearchKernels::default(),
+            McpServerConfig {
+                now_epoch_secs_override: Some(1_760_000_000),
+                ..McpServerConfig::default()
+            },
+            NoopOfflineFetcher,
+        );
+
+        let r_save = engine
+            .handle_raw_json(
+                "sess-mem",
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_memory_save\",\"arguments\":{\"key\":\"seark_core::l0_memory::compute_ttl_decay_q16\",\"title\":\"compute_ttl_decay_q16 Q0.16 decay invariant\",\"body\":\"Uses integer shift-divide without floats; pinned entries return 65536.\",\"scope\":\"seark\",\"pinned\":true}}}",
+            )
+            .unwrap();
+        let t_save = r_save
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        let p_save = parse_json(t_save).unwrap();
+        assert_eq!(p_save.get("hit_count").and_then(JsonValue::as_u64), Some(1));
+        assert_eq!(
+            p_save.get("pinned").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        let r_search = engine
+            .handle_raw_json(
+                "sess-mem",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_search\",\"arguments\":{\"query\":\"コンピュートのディケイ\",\"budget_tokens\":120}}}",
+            )
+            .unwrap();
+        let t_search = r_search
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        let p_search = parse_json(t_search).unwrap();
+        let hits = p_search.get("hits").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].get("source_tier").and_then(JsonValue::as_str),
+            Some("l0_memory")
+        );
+        assert_eq!(
+            hits[0].get("trust_level").and_then(JsonValue::as_str),
+            Some("verified_l0_memory")
+        );
+
+        let r_prom = engine
+            .handle_raw_json(
+                "sess-mem",
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"seark_memory_promote\",\"arguments\":{\"to_pack\":\"seark\",\"prune_promoted\":true}}}",
+            )
+            .unwrap();
+        let t_prom = r_prom
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        let p_prom = parse_json(t_prom).unwrap();
+        assert_eq!(
+            p_prom.get("promoted_docs").and_then(JsonValue::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            p_prom.get("pruned_from_l0").and_then(JsonValue::as_u64),
+            Some(1)
         );
     }
 }

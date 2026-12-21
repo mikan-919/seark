@@ -15,6 +15,7 @@ pub mod ed25519;
 pub mod fusion;
 pub mod hash;
 pub mod ident_index;
+pub mod l0_memory;
 pub mod l1_engine;
 pub mod mcp_session;
 pub mod net_guard;

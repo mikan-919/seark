@@ -46,7 +46,7 @@ jobs:
         run: cargo test --workspace --no-default-features
 
   kani-proofs:
-    name: Kani Formal Verification (P1-P7)
+    name: Kani Formal Verification (P1-P8)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

@@ -24,8 +24,12 @@ use seark_core::budget::{BudgetPackConfig, pack_search_hits};
 use seark_core::compaction::{CompactionOptions, build_upsert_tombstones, compact_pack_mount};
 use seark_core::ed25519::{MinisignPublicKey, ed25519_public_key_from_seed, sign_minisign};
 use seark_core::hash::xxh3_64;
+use seark_core::l0_memory::{
+    DEFAULT_PROMOTE_MIN_HITS, MemoryEntryInput, is_l0_memory_hit, merge_l0_and_l1_responses,
+};
 use seark_core::l1_engine::{
-    PackMount, SearchKernels, SearchParams, default_dense_adc, search_packs_with_kernels,
+    PackMount, SearchKernels, SearchParams, SearchResponse, SearchTimings, default_dense_adc,
+    search_packs_with_kernels,
 };
 use seark_core::rabitq::{encode_rabitq_doc, encode_sq4_doc};
 use seark_core::section_codec::{
@@ -36,6 +40,10 @@ use seark_core::srk_format::{DenseQuant, SectionKind, SrkFlags, SrkView};
 use seark_core::srk_writer::{SrkBuilder, SrkPackMeta, SrkSectionInput, encode_tombstone_bitset};
 use seark_core::tombstone::{TombstoneFileBuilder, TombstoneFileView};
 use seark_io::fetcher::{DEFAULT_MAX_CHARS, FetchOptions, GroundingFetcher};
+use seark_io::memory_store::{
+    DiskPromoteConfig, current_epoch_secs, load_or_init_memory_store, promote_l0_to_standalone_srk,
+    promote_l0_to_store_pack, resolve_default_memory_path, save_memory_store_atomic,
+};
 use seark_io::registry::{
     DEFAULT_REGISTRY_PUBKEY, DEFAULT_REGISTRY_URL, HttpRegistrySource, LocalDirRegistrySource,
     SyncOptions, default_store_dir, hex_encode_32, list_remote_registry_packs,
@@ -153,6 +161,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "registry" => cmd_registry(&args[1..]),
         "sync" => cmd_sync(&args[1..]),
+        "memory" => cmd_memory(&args[1..]),
         "fetch" => cmd_fetch(&args[1..]),
         "mcp" => cmd_mcp(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
@@ -170,8 +179,9 @@ seark {VERSION} — Clean-room local-first sparse-dense hybrid search & MCP grou
 USAGE:
     seark registry [list] [--registry <url_or_dir>] [--store <store_dir>] [--pubkey <RWQ...|64hex>] [--allow-unsigned] [--json]
     seark sync [<pack_id>...] [--pack <id>...] [--registry <url_or_dir>] [--store <store_dir>] [--pubkey <RWQ...|64hex>] [--require-signature] [--allow-unsigned] [--auto-compact] [--json]
-    seark search <query> [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--top-k 5] [--max-per-url 2] [--scope <tag>] [--prefer-scope <tag>] [--workspace-hints [--workspace-dir <dir>]] [--budget-tokens <N>] [--passthrough] [--min-score <0.0..1.0>] [--compact-context] [--json]
-    seark mcp [--stdio | --http 127.0.0.1:29484] [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--workspace-hints [--workspace-dir <dir>]] [--offline]
+    seark search <query> [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--memory <file.smem> | --no-memory] [--top-k 5] [--max-per-url 2] [--scope <tag>] [--prefer-scope <tag>] [--workspace-hints [--workspace-dir <dir>]] [--budget-tokens <N>] [--passthrough] [--min-score <0.0..1.0>] [--compact-context] [--json]
+    seark memory <save|list|delete|gc|promote> [options]
+    seark mcp [--stdio | --http 127.0.0.1:29484] [--packs <id_or_file.srk,...>] [--store <store_dir>] [--delta <delta.srk>...] [--tombstones <tombstones.bin>] [--memory <file.smem> | --no-memory] [--workspace-hints [--workspace-dir <dir>]] [--offline]
     seark fetch <url> [--anchor <id>] [--max-chars 4000] [--ignore-robots] [--json]
     seark pack build (--input <dir> | --rustdoc-html <dir>) --out <file.srk> [--mode embed_url_only|full_text] [--quant rabitq|binary1b] [--fine-sq4] [--gen-id 0] [--pack-id <name>] [--scope-tag <tag>] [--url-prefix <url>] [--max-files <N>] [--max-chunks <N>] [--dense-dim 512] [--tombstones-out <tombstones.bin>]
     seark pack tombstones --pack-id <name> --seq <u64> --spec <gen:num_docs:id1,id2;...> --out <tombstones.bin>
@@ -681,6 +691,8 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     let mut passthrough = false;
     let mut min_score_q16: Option<u32> = None;
     let mut compact_context = false;
+    let mut memory_path_opt: Option<PathBuf> = None;
+    let mut no_memory = false;
     let mut json_output = false;
 
     let mut i = 0;
@@ -736,6 +748,10 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                 min_score_q16 = Some(q16);
             }
             "--compact-context" => compact_context = true,
+            "--memory" => {
+                memory_path_opt = Some(PathBuf::from(next_val(args, &mut i, "--memory")?))
+            }
+            "--no-memory" => no_memory = true,
             "--json" => json_output = true,
             arg if arg.starts_with('-') => {
                 return Err(format!("unknown option '{arg}' for 'search'"));
@@ -805,7 +821,28 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
             bundles.push(m.bundle);
         }
     }
-    if bundles.is_empty() {
+    let resolved_mem_path =
+        resolve_default_memory_path(memory_path_opt.as_deref(), Some(workspace_dir.as_path()));
+    let should_mount_l0 = !no_memory
+        && (memory_path_opt.is_some() || (base_paths.is_empty() && resolved_mem_path.is_file()));
+    let loaded_l0 = if should_mount_l0 {
+        Some(
+            load_or_init_memory_store(&resolved_mem_path, "cli-search").map_err(|e| {
+                format!(
+                    "failed to load L0 memory '{}': {e}",
+                    resolved_mem_path.display()
+                )
+            })?,
+        )
+    } else {
+        None
+    };
+    let now_secs = current_epoch_secs();
+    let has_live_l0 = loaded_l0
+        .as_ref()
+        .is_some_and(|m| m.stats(now_secs).live_entries > 0);
+
+    if bundles.is_empty() && !has_live_l0 {
         return Err(format!(
             "no active packs found in '{}'; run 'seark registry list' or 'seark sync rust-std' first",
             effective_store.display()
@@ -826,8 +863,27 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
         preferred_scope_tag: preferred_scope,
     };
 
-    let resp = search_packs_with_kernels(&mounts, &params, simd_search_kernels())
-        .map_err(|e| e.to_string())?;
+    let l1_resp = if mounts.is_empty() {
+        SearchResponse {
+            hits: Vec::new(),
+            live_candidate_count: 0,
+            has_identifiers: false,
+            should_fallback_to_l2: true,
+            timings: SearchTimings::default(),
+        }
+    } else {
+        search_packs_with_kernels(&mounts, &params, simd_search_kernels())
+            .map_err(|e| e.to_string())?
+    };
+
+    let resp = if let Some(ref mem_store) = loaded_l0 {
+        let l0_resp = mem_store
+            .search(&params, now_secs)
+            .map_err(|e| e.to_string())?;
+        merge_l0_and_l1_responses(l0_resp, l1_resp, top_k, max_per_url)
+    } else {
+        l1_resp
+    };
 
     let packed = pack_search_hits(
         &resp,
@@ -886,9 +942,15 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
             } else {
                 format!("{}#{}", h.meta.url, h.meta.anchor)
             };
+            let tier = if is_l0_memory_hit(h) {
+                "l0_memory"
+            } else {
+                "l1_pack"
+            };
             print!(
-                "{{\"rank\":{},\"score_q16\":{},\"dense_q16\":{},\"sparse_q16\":{},\"ident_q16\":{},\"fresh_q16\":{},\"url\":\"{}\",\"title\":\"{}\",\"doc_type\":\"{}\",\"scope_tag\":\"{}\"",
+                "{{\"rank\":{},\"source_tier\":\"{}\",\"score_q16\":{},\"dense_q16\":{},\"sparse_q16\":{},\"ident_q16\":{},\"fresh_q16\":{},\"url\":\"{}\",\"title\":\"{}\",\"doc_type\":\"{}\",\"scope_tag\":\"{}\"",
                 idx + 1,
+                tier,
                 h.score_q16.raw(),
                 h.dense_q16.raw(),
                 h.sparse_q16.raw(),
@@ -934,9 +996,11 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
             } else {
                 format!("{}#{}", h.meta.url, h.meta.anchor)
             };
+            let tier_badge = if is_l0_memory_hit(h) { "[L0-MEM] " } else { "" };
             println!(
-                "  [{}] score={:.4} (q16={} | d={} sp={} id={} fr={}) {} [{}]",
+                "  [{}] {}score={:.4} (q16={} | d={} sp={} id={} fr={}) {} [{}]",
                 idx + 1,
+                tier_badge,
                 (h.score_q16.raw() as f64) / 65_536.0,
                 h.score_q16.raw(),
                 h.dense_q16.raw(),
@@ -1600,6 +1664,8 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
     let mut store_dir: Option<PathBuf> = None;
     let mut use_workspace_hints = false;
     let mut workspace_dir = PathBuf::from(".");
+    let mut memory_path_opt: Option<PathBuf> = None;
+    let mut no_memory = false;
     let mut offline_only = false;
 
     let mut i = 0;
@@ -1635,6 +1701,10 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
             "--workspace-dir" => {
                 workspace_dir = PathBuf::from(next_val(args, &mut i, "--workspace-dir")?)
             }
+            "--memory" => {
+                memory_path_opt = Some(PathBuf::from(next_val(args, &mut i, "--memory")?))
+            }
+            "--no-memory" => no_memory = true,
             "--offline" => offline_only = true,
             other => return Err(format!("unknown option '{other}' for 'mcp'")),
         }
@@ -1709,9 +1779,24 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
         });
     }
 
+    let (memory_path, initial_memory) = if no_memory {
+        (None, None)
+    } else {
+        let mpath =
+            resolve_default_memory_path(memory_path_opt.as_deref(), Some(workspace_dir.as_path()));
+        let ws_label = workspace_dir.to_string_lossy();
+        let mem = load_or_init_memory_store(&mpath, &ws_label)
+            .map_err(|e| format!("failed to load L0 memory '{}': {e}", mpath.display()))?;
+        (Some(mpath), Some(mem))
+    };
+
     let config = McpServerConfig {
         now_epoch_days: current_epoch_days(),
         workspace_hints,
+        memory_enabled: !no_memory,
+        memory_path,
+        store_dir: Some(effective_store),
+        initial_memory,
         ..McpServerConfig::default()
     };
     let kernels = simd_search_kernels();
@@ -1742,6 +1827,414 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
             serve_http(bind, &mut engine, None).map_err(|e| e.to_string())
         }
     }
+}
+
+fn cmd_memory(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    match sub {
+        "save" => cmd_memory_save(&args[1..]),
+        "list" | "status" => cmd_memory_list(&args[1..]),
+        "delete" | "rm" => cmd_memory_delete(&args[1..]),
+        "gc" => cmd_memory_gc(&args[1..]),
+        "promote" => cmd_memory_promote(&args[1..]),
+        _ => Err("usage: seark memory <save|list|delete|gc|promote> [options]".to_owned()),
+    }
+}
+
+fn cmd_memory_save(args: &[String]) -> Result<(), String> {
+    let mut title: Option<String> = None;
+    let mut body: Option<String> = None;
+    let mut key = String::new();
+    let mut anchor = String::new();
+    let mut scope_tag = String::new();
+    let mut doc_type = String::from("finding");
+    let mut ttl_secs: Option<u32> = None;
+    let mut pinned = false;
+    let mut memory_path_opt: Option<PathBuf> = None;
+    let mut workspace_dir = PathBuf::from(".");
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--title" => title = Some(next_val(args, &mut i, "--title")?.to_owned()),
+            "--body" => body = Some(next_val(args, &mut i, "--body")?.to_owned()),
+            "--key" | "--url" | "--symbol" => key = next_val(args, &mut i, "--key")?.to_owned(),
+            "--anchor" => anchor = next_val(args, &mut i, "--anchor")?.to_owned(),
+            "--scope" => scope_tag = next_val(args, &mut i, "--scope")?.to_owned(),
+            "--doc-type" => doc_type = next_val(args, &mut i, "--doc-type")?.to_owned(),
+            "--ttl-secs" => {
+                let v = next_val(args, &mut i, "--ttl-secs")?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid --ttl-secs integer".to_owned())?;
+                ttl_secs = Some(v.clamp(1, u64::from(u32::MAX)) as u32);
+            }
+            "--ttl-hours" => {
+                let h = next_val(args, &mut i, "--ttl-hours")?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid --ttl-hours integer".to_owned())?;
+                ttl_secs = Some(h.saturating_mul(3600).clamp(1, u64::from(u32::MAX)) as u32);
+            }
+            "--pin" | "--pinned" => pinned = true,
+            "--memory" => {
+                memory_path_opt = Some(PathBuf::from(next_val(args, &mut i, "--memory")?))
+            }
+            "--workspace-dir" => {
+                workspace_dir = PathBuf::from(next_val(args, &mut i, "--workspace-dir")?)
+            }
+            "--json" => json_output = true,
+            other => return Err(format!("unknown option '{other}' for 'memory save'")),
+        }
+        i += 1;
+    }
+
+    let title = title.ok_or_else(|| "missing --title for 'seark memory save'".to_owned())?;
+    let body = body.ok_or_else(|| "missing --body for 'seark memory save'".to_owned())?;
+    let mpath =
+        resolve_default_memory_path(memory_path_opt.as_deref(), Some(workspace_dir.as_path()));
+    let mut store = load_or_init_memory_store(&mpath, &workspace_dir.to_string_lossy())
+        .map_err(|e| e.to_string())?;
+    let out = store.upsert(
+        MemoryEntryInput {
+            key,
+            anchor,
+            title,
+            body,
+            scope_tag,
+            doc_type,
+            ttl_secs,
+            pinned,
+        },
+        current_epoch_secs(),
+    );
+    save_memory_store_atomic(&mpath, &store).map_err(|e| e.to_string())?;
+
+    if json_output {
+        println!(
+            "{{\"slot_id\":{},\"mem_key_hash\":\"{:016x}\",\"url\":\"{}\",\"anchor\":\"{}\",\"was_updated\":{},\"hit_count\":{},\"pinned\":{},\"logical_clock\":{},\"memory_path\":\"{}\"}}",
+            out.slot_id,
+            out.mem_key_hash,
+            escape_json(&out.url),
+            escape_json(&out.anchor),
+            out.was_updated,
+            out.hit_count,
+            out.pinned,
+            out.logical_clock,
+            escape_json(&mpath.to_string_lossy()),
+        );
+    } else {
+        println!(
+            "MEMORY SAVE OK slot={} key={:016x} hits={} pinned={} updated={} url={} (file={})",
+            out.slot_id,
+            out.mem_key_hash,
+            out.hit_count,
+            out.pinned,
+            out.was_updated,
+            out.url,
+            mpath.display()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_memory_list(args: &[String]) -> Result<(), String> {
+    let mut memory_path_opt: Option<PathBuf> = None;
+    let mut workspace_dir = PathBuf::from(".");
+    let mut include_expired = false;
+    let mut limit: usize = 50;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--memory" => {
+                memory_path_opt = Some(PathBuf::from(next_val(args, &mut i, "--memory")?))
+            }
+            "--workspace-dir" => {
+                workspace_dir = PathBuf::from(next_val(args, &mut i, "--workspace-dir")?)
+            }
+            "--include-expired" => include_expired = true,
+            "--limit" => {
+                limit = next_val(args, &mut i, "--limit")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --limit integer".to_owned())?
+                    .max(1);
+            }
+            "--json" => json_output = true,
+            other => return Err(format!("unknown option '{other}' for 'memory list'")),
+        }
+        i += 1;
+    }
+
+    let mpath =
+        resolve_default_memory_path(memory_path_opt.as_deref(), Some(workspace_dir.as_path()));
+    let store = load_or_init_memory_store(&mpath, &workspace_dir.to_string_lossy())
+        .map_err(|e| e.to_string())?;
+    let now_secs = current_epoch_secs();
+    let st = store.stats(now_secs);
+
+    if json_output {
+        print!(
+            "{{\"memory_path\":\"{}\",\"logical_clock\":{},\"live_entries\":{},\"pinned_entries\":{},\"expired_entries\":{},\"deleted_entries\":{},\"promotable_entries\":{},\"entries\":[",
+            escape_json(&mpath.to_string_lossy()),
+            st.logical_clock,
+            st.live_entries,
+            st.pinned_entries,
+            st.expired_entries,
+            st.deleted_entries,
+            st.promotable_entries,
+        );
+        let mut emitted = 0usize;
+        for (idx, rec) in store.entries().iter().enumerate() {
+            if rec.deleted {
+                continue;
+            }
+            let live = rec.admit(idx as u32, now_secs);
+            if live.is_none() && !include_expired {
+                continue;
+            }
+            if emitted > 0 {
+                print!(",");
+            }
+            let decay_raw = live.map_or(0, |w| w.decay_q16().raw());
+            print!(
+                "{{\"slot_id\":{},\"mem_key_hash\":\"{:016x}\",\"title\":\"{}\",\"url\":\"{}\",\"scope_tag\":\"{}\",\"pinned\":{},\"hit_count\":{},\"decay_q16\":{}}}",
+                idx,
+                rec.mem_key_hash,
+                escape_json(&rec.title),
+                escape_json(&rec.url),
+                escape_json(&rec.scope_tag),
+                rec.pinned,
+                rec.hit_count,
+                decay_raw,
+            );
+            emitted += 1;
+            if emitted >= limit {
+                break;
+            }
+        }
+        println!("]}}");
+    } else {
+        println!(
+            "L0 MEMORY {} (clock={}, live={}, pinned={}, promotable={}, expired={}, deleted={})",
+            mpath.display(),
+            st.logical_clock,
+            st.live_entries,
+            st.pinned_entries,
+            st.promotable_entries,
+            st.expired_entries,
+            st.deleted_entries,
+        );
+        let mut shown = 0usize;
+        for (idx, rec) in store.entries().iter().enumerate() {
+            if rec.deleted {
+                continue;
+            }
+            let live = rec.admit(idx as u32, now_secs);
+            if live.is_none() && !include_expired {
+                continue;
+            }
+            let decay_pct = live.map_or(0.0, |w| (w.decay_q16().raw() as f64) * 100.0 / 65_536.0);
+            println!(
+                "  - [slot={idx} key={:016x}] hits={} pinned={} ttl_health={:.1}% {} ({})",
+                rec.mem_key_hash, rec.hit_count, rec.pinned, decay_pct, rec.title, rec.url
+            );
+            shown += 1;
+            if shown >= limit {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_memory_delete(args: &[String]) -> Result<(), String> {
+    let mut key: Option<String> = None;
+    let mut anchor = String::new();
+    let mut hash_hex: Option<String> = None;
+    let mut run_gc = false;
+    let mut memory_path_opt: Option<PathBuf> = None;
+    let mut workspace_dir = PathBuf::from(".");
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--key" | "--url" => key = Some(next_val(args, &mut i, "--key")?.to_owned()),
+            "--anchor" => anchor = next_val(args, &mut i, "--anchor")?.to_owned(),
+            "--hash" => hash_hex = Some(next_val(args, &mut i, "--hash")?.to_owned()),
+            "--gc" => run_gc = true,
+            "--memory" => {
+                memory_path_opt = Some(PathBuf::from(next_val(args, &mut i, "--memory")?))
+            }
+            "--workspace-dir" => {
+                workspace_dir = PathBuf::from(next_val(args, &mut i, "--workspace-dir")?)
+            }
+            "--json" => json_output = true,
+            arg if arg.starts_with('-') => {
+                return Err(format!("unknown option '{arg}' for 'memory delete'"));
+            }
+            positional => {
+                if positional.len() == 16 && positional.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    hash_hex = Some(positional.to_owned());
+                } else {
+                    key = Some(positional.to_owned());
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if key.is_none() && hash_hex.is_none() && !run_gc {
+        return Err("provide <key_or_hash>, --key, --hash, or --gc".to_owned());
+    }
+
+    let mpath =
+        resolve_default_memory_path(memory_path_opt.as_deref(), Some(workspace_dir.as_path()));
+    let mut store = load_or_init_memory_store(&mpath, &workspace_dir.to_string_lossy())
+        .map_err(|e| e.to_string())?;
+    let mut deleted = false;
+    if let Some(ref hx) = hash_hex {
+        let h = u64::from_str_radix(hx.trim_start_matches("0x"), 16)
+            .map_err(|_| format!("invalid 16-hex hash '{hx}'"))?;
+        deleted |= store.delete_by_hash(h);
+    }
+    if let Some(ref k) = key {
+        deleted |= store.delete_by_key(k, &anchor);
+    }
+    let now_secs = current_epoch_secs();
+    let purged = if run_gc {
+        store.gc_compact(now_secs)
+    } else {
+        0
+    };
+    if deleted || purged > 0 {
+        save_memory_store_atomic(&mpath, &store).map_err(|e| e.to_string())?;
+    }
+    let st = store.stats(now_secs);
+
+    if json_output {
+        println!(
+            "{{\"deleted\":{},\"purged_slots\":{},\"live_entries\":{},\"logical_clock\":{}}}",
+            deleted, purged, st.live_entries, st.logical_clock
+        );
+    } else {
+        println!(
+            "MEMORY DELETE deleted={} purged_slots={} live_entries={}",
+            deleted, purged, st.live_entries
+        );
+    }
+    Ok(())
+}
+
+fn cmd_memory_gc(args: &[String]) -> Result<(), String> {
+    let mut forwarded = vec!["--gc".to_owned()];
+    forwarded.extend_from_slice(args);
+    cmd_memory_delete(&forwarded)
+}
+
+fn cmd_memory_promote(args: &[String]) -> Result<(), String> {
+    let mut to_pack: Option<String> = None;
+    let mut out_srk: Option<PathBuf> = None;
+    let mut pack_id_for_out = String::from("seark-memory");
+    let mut store_dir: Option<PathBuf> = None;
+    let mut memory_path_opt: Option<PathBuf> = None;
+    let mut workspace_dir = PathBuf::from(".");
+    let mut min_hits = DEFAULT_PROMOTE_MIN_HITS;
+    let mut include_unpinned = true;
+    let mut prune_promoted = false;
+    let mut auto_compact = false;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--to-pack" => to_pack = Some(next_val(args, &mut i, "--to-pack")?.to_owned()),
+            "--out" => out_srk = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
+            "--pack-id" => pack_id_for_out = next_val(args, &mut i, "--pack-id")?.to_owned(),
+            "--store" => store_dir = Some(PathBuf::from(next_val(args, &mut i, "--store")?)),
+            "--memory" => {
+                memory_path_opt = Some(PathBuf::from(next_val(args, &mut i, "--memory")?))
+            }
+            "--workspace-dir" => {
+                workspace_dir = PathBuf::from(next_val(args, &mut i, "--workspace-dir")?)
+            }
+            "--min-hits" => {
+                min_hits = next_val(args, &mut i, "--min-hits")?
+                    .parse::<u16>()
+                    .map_err(|_| "invalid --min-hits integer".to_owned())?
+                    .max(1);
+            }
+            "--pinned-only" => include_unpinned = false,
+            "--prune-promoted" => prune_promoted = true,
+            "--auto-compact" => auto_compact = true,
+            "--json" => json_output = true,
+            other => return Err(format!("unknown option '{other}' for 'memory promote'")),
+        }
+        i += 1;
+    }
+
+    if to_pack.is_none() && out_srk.is_none() {
+        return Err(
+            "specify either '--to-pack <pack_id>' (store delta/base) or '--out <file.srk>'"
+                .to_owned(),
+        );
+    }
+
+    let mpath =
+        resolve_default_memory_path(memory_path_opt.as_deref(), Some(workspace_dir.as_path()));
+    let mut mem = load_or_init_memory_store(&mpath, &workspace_dir.to_string_lossy())
+        .map_err(|e| e.to_string())?;
+    let cfg = DiskPromoteConfig {
+        min_hits,
+        include_unpinned,
+        prune_promoted,
+        auto_compact,
+    };
+    let now_secs = current_epoch_secs();
+
+    let rep = if let Some(ref out_file) = out_srk {
+        let pid = to_pack.as_deref().unwrap_or(&pack_id_for_out);
+        promote_l0_to_standalone_srk(&mut mem, out_file, pid, &cfg, now_secs)
+            .map_err(|e| e.to_string())?
+    } else {
+        let eff_store = store_dir.unwrap_or_else(default_store_dir);
+        let pid = to_pack.as_deref().unwrap_or("seark-memory");
+        promote_l0_to_store_pack(&mut mem, &eff_store, pid, &cfg, now_secs)
+            .map_err(|e| e.to_string())?
+    };
+
+    if rep.pruned_from_l0 > 0 {
+        save_memory_store_atomic(&mpath, &mem).map_err(|e| e.to_string())?;
+    }
+
+    if json_output {
+        println!(
+            "{{\"pack_id\":\"{}\",\"output_path\":\"{}\",\"active_rev\":{},\"generation_id\":{},\"promoted_docs\":{},\"total_live_docs\":{},\"pruned_from_l0\":{},\"compacted\":{}}}",
+            escape_json(&rep.pack_id),
+            escape_json(&rep.output_path.to_string_lossy()),
+            rep.active_rev
+                .as_ref()
+                .map_or_else(|| "null".to_owned(), |r| format!("\"{}\"", escape_json(r))),
+            rep.generation_id,
+            rep.promoted_docs,
+            rep.total_live_docs,
+            rep.pruned_from_l0,
+            rep.compacted,
+        );
+    } else {
+        println!(
+            "MEMORY PROMOTE OK pack={} gen={} promoted={} total_live={} pruned={} compacted={} out={}",
+            rep.pack_id,
+            rep.generation_id,
+            rep.promoted_docs,
+            rep.total_live_docs,
+            rep.pruned_from_l0,
+            rep.compacted,
+            rep.output_path.display()
+        );
+    }
+    Ok(())
 }
 
 fn escape_json(s: &str) -> String {

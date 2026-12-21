@@ -423,6 +423,13 @@ fn encode_ascii_skeleton(bytes: &[u8], palatalize_soft_g: bool) -> String {
             i += 2;
             continue;
         }
+        if rem.starts_with(b"ts") {
+            // English `-ts` / `ts` maps to Katakana `ツ` (`'t'` in タ行: `hits` -> `ヒッツ`/`ヒット`,
+            // `elements` -> `エレメント`, `points` -> `ポイント`, `stats` -> `スタッツ`).
+            push_dedup(&mut skel, 't');
+            i += 2;
+            continue;
+        }
         if rem.starts_with(b"sh") || rem.starts_with(b"ch") || rem.starts_with(b"th") {
             push_dedup(&mut skel, 's');
             i += 2;
@@ -591,6 +598,9 @@ mod tests {
             ("スタック", "stack"),
             ("セマフォ", "semaphore"),
             ("グラフ", "graph"),
+            ("ヒッツ", "hits"),
+            ("エレメント", "elements"),
+            ("パックサーチヒッツ", "pack_search_hits"),
         ];
         for (ja, en) in pairs {
             assert_cross_script_match(ja, en);

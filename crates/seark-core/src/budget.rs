@@ -23,31 +23,32 @@ pub const fn estimate_tokens_bytes(bytes: &[u8]) -> usize {
     if bytes.is_empty() {
         return 0;
     }
-    // Every ASCII byte contributes weight 3 (~4 bytes/token = 12/3); ASCII punctuation/symbols
-    // contribute weight 6 (~2 bytes/token); UTF-8 leading non-ASCII bytes (0xC0..=0xFF)
-    // contribute weight 16 (~1.33 tokens per CJK/non-ASCII char), while UTF-8 continuation
-    // bytes (0x80..=0xBF) contribute 0 so multi-byte characters are counted monotonically.
-    let mut weight_twelfths: usize = 0;
+    // Every ASCII alnum/space byte contributes weight 4 (4/16 = 0.25 tok/byte = 4 bytes/tok);
+    // ASCII punctuation/symbols contribute weight 8 (8/16 = 0.50 tok/byte = 2 bytes/tok);
+    // UTF-8 leading non-ASCII bytes (0xC0..=0xFF) contribute weight 21 (21/16 = 1.3125 tok/char),
+    // while UTF-8 continuation bytes (0x80..=0xBF) contribute 0 so multi-byte characters are
+    // counted monotonically and ceiling division reduces to a 1-cycle `>> 4` shift (zero SAT blowup).
+    let mut weight_sixteenths: usize = 0;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
         let w = if b < 0x80 {
             if b.is_ascii_alphanumeric() || b == b' ' {
-                3
+                4
             } else {
-                6
+                8
             }
         } else if (b & 0xC0) == 0x80 {
             // UTF-8 continuation byte.
             0
         } else {
             // Non-ASCII UTF-8 leading byte.
-            16
+            21
         };
-        weight_twelfths = weight_twelfths.saturating_add(w);
+        weight_sixteenths = weight_sixteenths.saturating_add(w);
         i += 1;
     }
-    let est = weight_twelfths.div_ceil(12);
+    let est = weight_sixteenths.saturating_add(15) >> 4;
     if est == 0 { 1 } else { est }
 }
 
